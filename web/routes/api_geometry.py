@@ -5,7 +5,6 @@ import json
 import logging
 import math
 import os
-import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,6 +19,7 @@ from scipy.spatial import ConvexHull
 
 from .. import database
 from .api_results import _parse_site_string
+from proteaflow.judgement.registry import identify_tool
 
 logger = logging.getLogger(__name__)
 
@@ -207,31 +207,9 @@ def _find_structure_file(design_id: str, tool: str, out_dir: Path) -> tuple[Opti
     return None, ""
 
 
-_TOOL_PREFIXES = {
-    "rfdiffusion3": "rfdiffusion3",
-    "rfdiffusion": "rfdiffusion",
-    "boltzgen": "boltzgen",
-    "bindcraft": "bindcraft",
-    "bindcraft2": "bindcraft2",
-    "pxdesign": "pxdesign",
-    "proteina_complexa": "proteina_complexa",
-    "proteina": "proteina",
-}
-
-
 def _infer_tool(design_id: str) -> str:
-    """Infer tool name from design_id prefix (e.g. 'rfdiffusion_0042' -> 'rfdiffusion')."""
-    did = design_id.lower()
-    # A multi-dir rerank prefixes ids with the source directory
-    # ("out_helix__rfdiffusion_0007"), which defeats every startswith() test
-    # below. loader.py and generate_binders strip it; these copies did not.
-    if "__" in did:
-        did = did.rsplit("__", 1)[-1]
-    # Check longer prefixes first (proteina_complexa before proteina)
-    for prefix in sorted(_TOOL_PREFIXES, key=len, reverse=True):
-        if did.startswith(prefix):
-            return _TOOL_PREFIXES[prefix]
-    return "unknown"
+    """Infer tool name from design_id prefix via canonical registry."""
+    return identify_tool(design_id)
 
 
 def _sanitize_metrics(row: dict) -> dict:
@@ -734,11 +712,11 @@ async def stream_geometry(job_id: str):
             csv_mtime = csv_path.stat().st_mtime
             if cache_mtime > csv_mtime:
                 try:
-                    # Validate cache is readable JSON
-                    cache_path.read_bytes()[:10]
+                    # Validate cache is parseable JSON before short-circuiting
+                    json.loads(cache_path.read_text())
                     yield f"data: {json.dumps({'type': 'done'})}\n\n"
                     return
-                except OSError:
+                except (OSError, json.JSONDecodeError):
                     pass
 
         # Count total designs for initial progress event
@@ -750,17 +728,20 @@ async def stream_geometry(job_id: str):
 
         yield f"data: {json.dumps({'type': 'progress', 'done': 0, 'total': total, 'found': 0})}\n\n"
 
-        # Run computation in a thread with progress callback
+        # Run computation in a thread with thread-safe progress callback
+        loop = asyncio.get_running_loop()
         progress_queue = asyncio.Queue(maxsize=500)
 
-        def on_progress(done, total_count, found):
+        def _enqueue(item):
             try:
-                progress_queue.put_nowait((done, total_count, found))
+                progress_queue.put_nowait(item)
             except asyncio.QueueFull:
                 pass
 
+        def on_progress(done, total_count, found):
+            loop.call_soon_threadsafe(_enqueue, (done, total_count, found))
+
         # Start computation in background thread
-        loop = asyncio.get_event_loop()
         compute_task = loop.run_in_executor(
             None, _compute_geometry, out_dir, site_str, on_progress, target_pdb
         )

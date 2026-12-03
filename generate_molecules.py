@@ -67,7 +67,6 @@ import os
 import shutil
 import subprocess
 import sys
-import time
 from multiprocessing import Pool, cpu_count
 from pathlib import Path
 
@@ -79,17 +78,13 @@ import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
 
 # ── Import shared functions from generate_binders ─────────────────────────────
-import generate_binders as _gb
-from generate_binders import (
-    log, run_cmd, _safe_float,
-)
+from generate_binders import log, run_cmd
 from pocket_utils import (
     extract_pocket_pdb, compute_pocket_center, compute_bbox_size,
     parse_site_multichain, site_pairs_chains,
 )
 from mol_scoring import (
-    parse_sdf, score_molecules, rank_molecules, write_rankings_csv,
-    compute_diversity,
+    rank_molecules, write_rankings_csv, compute_diversity,
 )
 
 # ── Constants ─────────────────────────────────────────────────────────────────
@@ -514,8 +509,8 @@ def _run_unidock_batch(receptor_pdbqt, sdf_paths, center, bbox_size, out_dir):
     Returns dict: sdf_path -> (vina_score, docked_sdf_path_or_None).
     Falls back to None if Uni-Dock is not installed.
     """
-    unidock_env = cfg.conda_env("unidock")
-    unidock_bin = os.path.join(unidock_env, "bin", "unidock") if os.path.isabs(unidock_env) else None
+    unidock_prefix = cfg.conda_env_prefix("unidock")
+    unidock_bin = os.path.join(unidock_prefix, "bin", "unidock") if unidock_prefix else None
     if not unidock_bin or not os.path.exists(unidock_bin):
         return None  # Uni-Dock not available
 
@@ -647,8 +642,6 @@ def _run_unidock_batch(receptor_pdbqt, sdf_paths, center, bbox_size, out_dir):
 
     if n_docked_gpu > 0 and n_docked_cpu > 0:
         log(f"  Docking: {n_docked_gpu} GPU + {n_docked_cpu} CPU = {total} total")
-    elif n_docked_gpu > 0:
-        pass  # summary logged by caller
 
     # Parse results — Uni-Dock writes docked PDBQT files with scores in remarks
     results = {}
@@ -1487,9 +1480,6 @@ Examples:
                 log(f"  {tool} diversity (Tanimoto): {div:.3f}")
 
         # Write outputs
-        scoring_dir = out_dir / "scoring"
-        scoring_dir.mkdir(parents=True, exist_ok=True)
-
         write_rankings_csv(ranked, out_dir / "rankings.csv")
         copy_top_molecules(ranked, out_dir / "top_molecules", n=args.top_n,
                            target_pdb=str(target_path),
@@ -1531,9 +1521,10 @@ Examples:
         log(f"  dashboard.png   — summary plot")
     log(f"  pocket/         — extracted pocket PDB + center info")
 
-    # Machine-readable outcome + a real exit code (0 clean / 3 nothing ranked /
-    # 4 partial). This script used to always exit 0 with no status file, so a
-    # caller could not distinguish success from total tool failure.
+    if args.dry_run:
+        log("Dry run complete — no status.json written.")
+        sys.exit(0)
+
     from mol_scoring import write_mol_status_json
     _rc = write_mol_status_json(Path(out_dir) / "status.json", args,
                                 tool_results, all_molecules, ranked,

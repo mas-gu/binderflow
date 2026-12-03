@@ -2,51 +2,32 @@
 
 import asyncio
 import csv
-import io
 import re
 import shutil
 import sqlite3
-import time
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request, Query
 from pydantic import BaseModel
 
 from .. import database
-from ..config import OUTPUTS_BASE, HOSTNAME, TOOL_PREFIXES
+from ..config import MOLECULE_OUTPUTS_BASE, OUTPUTS_BASE
+from proteaflow.judgement.registry import identify_tool
 
 router = APIRouter(prefix="/api/manager", tags=["manager"])
 
-# design_id prefix → tool, longest prefix first. Matching has to be
-# longest-first: "proteina_complexa_0001" starts with both "proteina_" and
-# "proteina_complexa_", and a naive did.split("_")[0] would call it "proteina"
-# while missing "rfdiffusion3_"/"bindcraft2_" entirely.
-_TOOL_PREFIXES_ORDERED = sorted(
-    TOOL_PREFIXES.items(), key=lambda kv: len(kv[0]), reverse=True
-)
-
 
 def _tool_from_design_id(design_id: str) -> str | None:
-    """Infer the tool name from a design_id by longest-prefix match."""
-    did = design_id.strip().lower()
-    if not did:
-        return None
-    # A multi-dir rerank prefixes ids with the source directory
-    # ("out_helix__rfdiffusion_0007"), which defeats every startswith() test
-    # below. loader.py and generate_binders strip it; these copies did not.
-    if "__" in did:
-        did = did.rsplit("__", 1)[-1]
-    for prefix, tool in _TOOL_PREFIXES_ORDERED:
-        if did.startswith(prefix):
-            return tool
-    return None
+    """Infer the tool name from a design_id via canonical registry."""
+    t = identify_tool(design_id)
+    return None if t == "unknown" else t
 
 
 def _safe_path(path_str: str) -> Path:
-    """Resolve a path and ensure it's under OUTPUTS_BASE."""
+    """Resolve a path and ensure it is inside OUTPUTS_BASE or MOLECULE_OUTPUTS_BASE."""
     p = Path(path_str).resolve()
-    base = OUTPUTS_BASE.resolve()
-    if not str(p).startswith(str(base)):
+    allowed = (OUTPUTS_BASE.resolve(), MOLECULE_OUTPUTS_BASE.resolve())
+    if not any(p.is_relative_to(base) for base in allowed):
         raise HTTPException(403, "Path is outside allowed directory")
     return p
 
@@ -222,16 +203,19 @@ async def import_dir(req: ImportRequest, request: Request):
     tools, design_count = _extract_tools_from_csv(rankings)
     run_params = _parse_run_params(source / "run_params.txt")
 
-    # Determine project and name
-    project = req.project or source.parent.name
+    # Determine project and name (sanitize project to block path traversal)
+    raw_project = (req.project or source.parent.name or "unassigned").strip()
+    project = re.sub(r"[^a-zA-Z0-9._-]", "_", raw_project).strip("._") or "unassigned"
     name = req.name or source.name
 
     # If source is not under OUTPUTS_BASE/{project}/, copy it there
     base = OUTPUTS_BASE.resolve()
-    dest_project_dir = base / project
+    dest_project_dir = (base / project).resolve()
+    if not dest_project_dir.is_relative_to(base):
+        raise HTTPException(400, "Invalid project name")
     dest_dir = dest_project_dir / source.name
 
-    if str(source).startswith(str(base)):
+    if source.is_relative_to(base):
         # Already under OUTPUTS_BASE — use as-is
         final_dir = source
         copied = False

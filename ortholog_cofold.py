@@ -62,7 +62,66 @@ def log(m):
 
 
 def read_fasta(p):
-    return "".join(l.strip() for l in open(p) if not l.startswith(">"))
+    with open(p) as fh:
+        return "".join(l.strip() for l in fh if not l.startswith(">"))
+
+
+def _compute_ortholog_pose_rmsd(cif_a, cif_b):
+    """Superpose target chain A of two co-folded complexes and return binder chain B CA RMSD.
+
+    Detects when Boltz-2 docks the binder to a completely different epitope on the ortholog
+    even if iPTM stays similar.
+    """
+    try:
+        import numpy as np
+        from proteaflow.structure import (
+            AA3_TO_1,
+            align_complex_resnums_to_target,
+            iter_struct_atoms,
+        )
+    except Exception:
+        return None
+    if not cif_a or not cif_b:
+        return None
+
+    def _ca_and_seq_by_chain(path):
+        coords, seq_map = {}, {}
+        for ch, rn, rname, aname, x, y, z, _ in iter_struct_atoms(path, atom_filter={"CA"}):
+            coords.setdefault(ch, {})[rn] = (x, y, z)
+            seq_map.setdefault(ch, {})[rn] = AA3_TO_1.get(rname, "X")
+        return coords, seq_map
+
+    ca_a, seq_a = _ca_and_seq_by_chain(cif_a)
+    ca_b, seq_b = _ca_and_seq_by_chain(cif_b)
+    ta, tb = ca_a.get("A", {}), ca_b.get("A", {})
+    ba, bb = ca_a.get("B", {}), ca_b.get("B", {})
+    # Sequence-align target chains so any ortholog insertion/deletion stays in register
+    rnums_a = sorted(ta)
+    rnums_b = sorted(tb)
+    s_a = "".join(seq_a.get("A", {}).get(r, "X") for r in rnums_a)
+    s_b = "".join(seq_b.get("A", {}).get(r, "X") for r in rnums_b)
+    b_to_a = align_complex_resnums_to_target(s_b, rnums_b, s_a, rnums_a)
+    aligned_pairs = [(rb, ra) for rb, ra in sorted(b_to_a.items()) if rb in tb and ra in ta]
+    if len(aligned_pairs) < 5:
+        common_t = sorted(set(ta) & set(tb))
+        aligned_pairs = [(r, r) for r in common_t]
+    common_b = sorted(set(ba) & set(bb))
+    if len(aligned_pairs) < 5 or len(common_b) < 5:
+        return None
+
+    P = np.asarray([tb[rb] for rb, _ in aligned_pairs], dtype=np.float64)
+    Q = np.asarray([ta[ra] for _, ra in aligned_pairs], dtype=np.float64)
+    Pm, Qm = P.mean(axis=0), Q.mean(axis=0)
+    H = (P - Pm).T @ (Q - Qm)
+    U, _, Vt = np.linalg.svd(H)
+    d = 1.0 if np.linalg.det(Vt.T @ U.T) >= 0.0 else -1.0
+    R = Vt.T @ np.diag([1.0, 1.0, d]) @ U.T
+    t = Qm - R @ Pm
+
+    Bb = np.asarray([bb[r] for r in common_b], dtype=np.float64)
+    Ba = np.asarray([ba[r] for r in common_b], dtype=np.float64)
+    Bb_aligned = Bb @ R.T + t
+    return round(float(np.sqrt(np.mean(np.sum((Bb_aligned - Ba) ** 2, axis=1)))), 2)
 
 
 def load_designs(args):
@@ -124,9 +183,12 @@ def target_msa(seq, label, work, devices):
                  f"      sequence: {seq}\n")
     cmd = boltz_cmd(str(y), "--out_dir", str(d), "--use_msa_server",
                     "--recycling_steps", "1", "--diffusion_samples", "1",
-                    "--sampling_steps", "10")
+                    "--sampling_steps", "10", "--no_kernels")
+    env = dict(os.environ)
+    if devices:
+        env["CUDA_VISIBLE_DEVICES"] = devices
     log(f"  [{label}] fetching target MSA (ColabFold server, rate-limited)...")
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, env=env)
     hits = sorted(d.glob("**/msa/*_0.csv"))
     if not hits:
         log(f"  [{label}] WARNING: no MSA produced; falling back to --use_msa_server per design")
@@ -165,8 +227,10 @@ def parse_confidence(out_dir):
             if stem.endswith(suf):
                 stem = stem[: -len(suf)]
         prev = res.get(stem)
+        cifs = sorted(j.parent.glob("*model*.cif"))
         cur = {"iptm": d.get("iptm"), "ptm": d.get("ptm"),
-               "plddt": d.get("complex_plddt") or d.get("plddt")}
+               "plddt": d.get("complex_plddt") or d.get("plddt"),
+               "cif": str(cifs[0]) if cifs else None}
         if prev is None or (cur["iptm"] or -1) > (prev["iptm"] or -1):
             res[stem] = cur
     return res
@@ -179,8 +243,9 @@ def run_species(label, target_seq, designs, site_idx, work, devices, msa):
     for name, seq in designs:
         write_yaml(ydir / f"{name}.yaml", target_seq, seq, msa, site_idx)
     cmd = boltz_cmd(str(ydir), "--out_dir", str(d),
-                    "--recycling_steps", "3", "--diffusion_samples", "1",
-                    "--sampling_steps", "200", "--preprocessing-threads", "24")
+                    "--recycling_steps", "2", "--diffusion_samples", "1",
+                    "--sampling_steps", "200", "--preprocessing-threads", "24",
+                    "--no_kernels")
     if msa is None:
         cmd.append("--use_msa_server")
     env = dict(os.environ)
@@ -273,12 +338,16 @@ def main():
         a, b = ra.get(name, {}), rb.get(name, {})
         ia, ib = a.get("iptm"), b.get("iptm")
         delta = (ib - ia) if (ia is not None and ib is not None) else None
+        retained = round(ib / ia, 3) if (ia is not None and ia > 0 and ib is not None) else ""
+        pose_rmsd = _compute_ortholog_pose_rmsd(a.get("cif"), b.get("cif"))
         rows.append({
             "design_id": name, "length": len(seq),
             f"iptm_{args.label_a}": round(ia, 4) if ia is not None else "",
             f"iptm_{args.label_b}": round(ib, 4) if ib is not None else "",
             "delta_iptm": round(delta, 4) if delta is not None else "",
-            "retained_frac": round(ib / ia, 3) if (ia and ib) else "",
+            "retained_frac": retained,
+            "pose_rmsd": pose_rmsd if pose_rmsd is not None else "",
+            "same_epitope": (pose_rmsd <= 4.0) if pose_rmsd is not None else "",
             f"plddt_{args.label_a}": round(a.get("plddt") or 0, 2) if a else "",
             f"plddt_{args.label_b}": round(b.get("plddt") or 0, 2) if b else "",
         })

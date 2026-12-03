@@ -362,46 +362,55 @@
         // Tool toggle
         if (!filters.active_tools.has(design.tool)) return false;
 
-        // Quality filters — NaN pass-through
+        // Quality filters — NaN pass-through (using canonical rankings.csv column names)
         if (m.boltz_iptm != null && m.boltz_iptm < filters.min_iptm) return false;
         if (m.esmfold_plddt != null && m.esmfold_plddt < filters.min_plddt) return false;
         if (m.refolding_rmsd != null && m.refolding_rmsd > filters.max_refolding_rmsd) return false;
-        if (m.boltz_interface_pae != null && m.boltz_interface_pae > filters.max_interface_pae) return false;
+        const ifacePae = m.boltz_mean_interface_pae ?? m.boltz_interface_pae;
+        if (ifacePae != null && ifacePae > filters.max_interface_pae) return false;
         if (m.boltz_site_mean_pae != null && m.boltz_site_mean_pae > filters.max_site_pae) return false;
         if (m.rosetta_sc != null && m.rosetta_sc < filters.min_sc) return false;
-        if (m.interface_ke != null && m.interface_ke > filters.max_interface_ke) return false;
+        const ifaceKe = m.interface_KE_fraction ?? m.interface_ke;
+        if (ifaceKe != null && ifaceKe > filters.max_interface_ke) return false;
         if (m.max_aa_fraction != null && m.max_aa_fraction > filters.max_aa_fraction) return false;
 
         // Geometric filters
         if (m.site_interface_fraction != null && m.site_interface_fraction < filters.min_sif) return false;
-        if (m.site_centroid_dist != null && m.site_centroid_dist > filters.max_centroid_dist) return false;
+        const centroidDist = m.site_centroid_dist_CA ?? m.site_centroid_dist_heavy ?? m.site_centroid_dist;
+        if (centroidDist != null && centroidDist > filters.max_centroid_dist) return false;
         if (m.site_cos_angle != null && m.site_cos_angle < filters.min_cos_angle) return false;
         if (m.site_contact_fraction != null && m.site_contact_fraction < filters.min_contact_fraction) return false;
 
         // No cysteine
         if (filters.no_cys && m.binder_sequence && m.binder_sequence.includes('C')) return false;
 
-        // SS bias
-        if (filters.ss_bias === 'helix' && m.binder_helix_frac != null && m.binder_helix_frac < 0.4) return false;
-        if (filters.ss_bias === 'sheet' && m.binder_sheet_frac != null && m.binder_sheet_frac < 0.3) return false;
-        if (filters.ss_bias === 'balanced') {
-            if (m.binder_helix_frac != null && m.binder_helix_frac >= 0.6) return false;
-            if (m.binder_sheet_frac != null && m.binder_sheet_frac >= 0.4) return false;
-        }
+        // SS bias (balanced = no filter, matching generate_binders.py)
+        if (filters.ss_bias === 'helix' && m.binder_sheet_frac != null && m.binder_sheet_frac > 0.5) return false;
+        if (filters.ss_bias === 'sheet' && m.binder_helix_frac != null && m.binder_helix_frac > 0.7) return false;
 
         return true;
     }
 
     function recalcScore(m) {
         if (!m) return null;
-        const plddt = m.boltz_binder_plddt != null ? m.boltz_binder_plddt
-            : m.esmfold_plddt != null ? m.esmfold_plddt : null;
-        const iptm = m.boltz_iptm != null ? m.boltz_iptm : null;
+        let plddt = m.boltz_binder_plddt ?? m.bc2_plddt ?? m.bc_binder_plddt
+            ?? m.px_plddt ?? m.pc_plddt ?? m.esmfold_plddt ?? null;
+        if (plddt != null && plddt <= 1.5) plddt *= 100;
+        const iptm = m.boltz_iptm ?? m.bc2_i_ptm ?? m.bg_design_to_target_iptm
+            ?? m.px_iptm ?? m.pc_iptm ?? m.bc_i_ptm ?? null;
         const dg = m.rosetta_dG != null ? m.rosetta_dG : null;
         if (iptm == null) return null;
+        const wSum = filters.w_plddt + filters.w_iptm + filters.w_dg;
+        const wp = wSum > 0 ? filters.w_plddt / wSum : 0.3;
+        const wi = wSum > 0 ? filters.w_iptm / wSum : 0.6;
+        const wd = wSum > 0 ? filters.w_dg / wSum : 0.1;
         const dg_norm = dg != null ? clamp(-dg / 40, 0, 1) : 0;
         const plddt_norm = plddt != null ? plddt / 100 : 0;
-        return filters.w_plddt * plddt_norm + filters.w_iptm * iptm + filters.w_dg * dg_norm;
+        let score = wp * plddt_norm + wi * iptm + wd * dg_norm;
+        if (m.boltz_site_mean_pae != null && m.boltz_site_mean_pae > 4.0) {
+            score -= Math.min(0.25, (m.boltz_site_mean_pae - 4.0) * 0.02);
+        }
+        return score;
     }
 
     function runFilters() {
@@ -570,11 +579,16 @@
         const btn = document.getElementById('lr-view-detail');
         if (btn) {
             btn.addEventListener('click', () => {
-                // Switch to detail tab and select this design
+                // Switch to detail tab and select this design (match option by design_id text)
                 const detailSelect = document.getElementById('detail-select');
                 if (detailSelect) {
-                    detailSelect.value = d.design_id;
-                    detailSelect.dispatchEvent(new Event('change'));
+                    const matchOpt = Array.from(detailSelect.options).find(
+                        o => o.value === d.design_id || o.textContent.includes(d.design_id)
+                    );
+                    if (matchOpt) {
+                        detailSelect.value = matchOpt.value;
+                        detailSelect.dispatchEvent(new Event('change'));
+                    }
                 }
                 const tabBtn = document.querySelector('.tab-btn[data-tab="detail"]');
                 if (tabBtn) tabBtn.click();
@@ -766,7 +780,8 @@
         const val = (id, fallback) => {
             const el = document.getElementById(id);
             if (!el) return fallback;
-            return parseFloat(el.value) || fallback;
+            const parsed = parseFloat(el.value);
+            return Number.isFinite(parsed) ? parsed : fallback;
         };
 
         filters.min_iptm = val('lr-min-iptm', 0);
@@ -923,8 +938,9 @@
             return;
         }
 
-        // Determine columns from the first design's metrics
-        const metricKeys = Object.keys(passingDesigns[0].metrics || {});
+        // Determine columns from the first design's metrics (avoid duplicating leading columns)
+        const leading = new Set(['rank', 'design_id', 'tool', 'combined_score_live']);
+        const metricKeys = Object.keys(passingDesigns[0].metrics || {}).filter(k => !leading.has(k));
         const header = ['rank', 'design_id', 'tool', 'combined_score_live', ...metricKeys];
         // Sort by score descending
         passingDesigns.sort((a, b) => (b.combined_score_live || 0) - (a.combined_score_live || 0));

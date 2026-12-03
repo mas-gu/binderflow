@@ -48,10 +48,11 @@ try:
 except ImportError:                                    # usable outside the repo too
     cfg = None
 
-THREE2ONE = {"ALA": "A", "ARG": "R", "ASN": "N", "ASP": "D", "CYS": "C", "GLN": "Q",
-             "GLU": "E", "GLY": "G", "HIS": "H", "ILE": "I", "LEU": "L", "LYS": "K",
-             "MET": "M", "PHE": "F", "PRO": "P", "SER": "S", "THR": "T", "TRP": "W",
-             "TYR": "Y", "VAL": "V", "MSE": "M"}
+from proteaflow.structure import (
+    AA3_TO_1 as THREE2ONE,
+    iter_struct_atoms,
+    to_clean_pdb,
+)
 IFACE_CUT = 5.0
 # Positions we refuse to mutate to His even when they are at the interface: Gly often
 # carries a backbone conformation no side chain can adopt, Pro breaks the chain, and Cys
@@ -64,29 +65,15 @@ def log(msg):
 
 
 def load_residues(pdb_path, chains=None):
+    """Load heavy-atom residues from PDB or mmCIF (handles digit-prefixed H safely)."""
     out = {}
-    for line in open(pdb_path):
-        if not line.startswith("ATOM"):
-            continue
-        if line[16] not in (" ", "A"):
-            continue
-        ch = line[21]
+    for ch, num, rn, name, x, y, z, _ in iter_struct_atoms(pdb_path, heavy_only=True):
         if chains and ch not in chains:
             continue
-        rn = line[17:20].strip()
         if rn not in THREE2ONE:
             continue
-        try:
-            num = int(line[22:26])
-        except ValueError:
-            continue
-        if line[26].strip():
-            continue
-        name = line[12:16].strip()
-        if name.startswith("H") or line[76:78].strip() == "H":
-            continue
         e = out.setdefault((ch, num), {"name": rn, "atoms": {}})
-        e["atoms"][name] = (float(line[30:38]), float(line[38:46]), float(line[46:54]))
+        e["atoms"][name] = (x, y, z)
     return out
 
 
@@ -168,9 +155,17 @@ def ligandmpnn_paths():
 
 def build_inputs(complexes, binder_chain, target_chain, his_bias, cutoff,
                  site_chain, site_nums, redesign_scope, work):
-    """Write the bias / redesign JSONs LigandMPNN reads. Returns (json paths, report)."""
+    """Write the bias / redesign JSONs LigandMPNN reads (converts .cif -> .pdb if needed)."""
     bias_multi, redes_multi, report = {}, {}, []
-    for pdb in complexes:
+    conv_dir = work / "_converted_pdbs"
+    for struct_in in complexes:
+        pdb = Path(struct_in)
+        if pdb.suffix.lower() in (".cif", ".mmcif"):
+            conv_dir.mkdir(exist_ok=True)
+            conv_pdb = conv_dir / f"{pdb.stem}.pdb"
+            with to_clean_pdb(pdb, strip_hetatm=True) as tmp_pdb:
+                conv_pdb.write_bytes(tmp_pdb.read_bytes())
+            pdb = conv_pdb
         res = load_residues(pdb)
         chains = sorted({k[0] for k in res})
         if binder_chain not in chains or target_chain not in chains:
@@ -226,10 +221,10 @@ def run_mpnn(pdb_list, bias_path, redes_path, binder_chain, out_dir, n_seqs,
     cmd = ["conda", "run", "--no-capture-output", *conda_args,
            "python", f"{d}/run.py",
            "--model_type", "protein_mpnn",
-           "--pdb_path_multi", str(pdb_list),
-           "--out_folder", str(out_dir),
+           "--pdb_path_multi", str(Path(pdb_list).resolve()),
+           "--out_folder", str(Path(out_dir).resolve()),
            "--chains_to_design", binder_chain,
-           "--bias_AA_per_residue_multi", str(bias_path),
+           "--bias_AA_per_residue_multi", str(Path(bias_path).resolve()),
            "--number_of_batches", str(n_seqs),
            "--batch_size", "1",
            "--temperature", str(temperature),
@@ -255,10 +250,9 @@ def run_mpnn(pdb_list, bias_path, redes_path, binder_chain, out_dir, n_seqs,
         else:
             log("  NOTE: side-chain packing checkpoint not found; packing may fail")
     if ckpt:
-        cmd[cmd.index("--model_type"):cmd.index("--model_type")] = []
         cmd += ["--checkpoint_protein_mpnn", ckpt]
     if redes_path:
-        cmd += ["--redesigned_residues_multi", str(redes_path)]
+        cmd += ["--redesigned_residues_multi", str(Path(redes_path).resolve())]
     log("  " + " ".join(cmd))
     if dry_run:
         return 0, cmd
@@ -382,7 +376,7 @@ def main():
         site_nums = {n + args.site_offset for n in site_nums}
         log(f"  --site_offset {args.site_offset:+d} applied: site is now "
             f"{sorted(site_nums)[:6]}{'...' if len(site_nums) > 6 else ''}")
-    out_dir = Path(args.out_dir)
+    out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     work = out_dir / "_inputs"
     work.mkdir(exist_ok=True)

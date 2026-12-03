@@ -358,7 +358,7 @@ Goal: Identify if binder design is feasible for a given target.
 
 ```bash
 # Single site, test mode, 3 fast tools
-python generate_binders3_new.py \
+python generate_binders.py \
   --target target.pdb \
   --site "A:11-17,119-124" \
   --length 60-80 \
@@ -376,7 +376,7 @@ Goal: Generate diverse binders with high confidence for experimental testing.
 
 ```bash
 # Phase 1: Two site definitions, standard mode, all tools
-python generate_binders3_new.py \
+python generate_binders.py \
   --target target.pdb \
   --site "A:11-17,119-124" \
   --length 60-80 \
@@ -386,7 +386,7 @@ python generate_binders3_new.py \
   --out_dir ./campaign_site1/
 
 # Phase 2: Shifted site
-python generate_binders3_new.py \
+python generate_binders.py \
   --target target.pdb \
   --site "A:13-20,117-126" \
   --length 60-80 \
@@ -415,7 +415,7 @@ Goal: Maximize probability of finding high-affinity binders.
 ```bash
 # Phase 1: Three site definitions, production mode
 for SITE in "A:11-17,119-124" "A:13-20,117-126" "A:15-22,115-120"; do
-  python generate_binders3_new.py \
+  python generate_binders.py \
     --target target.pdb \
     --site "$SITE" \
     --length 60-80 \

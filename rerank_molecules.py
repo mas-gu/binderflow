@@ -46,30 +46,25 @@ Usage:
 
 import argparse
 import csv
-import math
 import os
 import sys
 from collections import Counter
 from pathlib import Path
 
-import numpy as np
-
 # ── Imports from pipeline ────────────────────────────────────────────────────
 
-# Add parent dir to path for imports
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import generate_binders as _gb
 from generate_binders import log
 from pocket_utils import (
-    extract_pocket_pdb, compute_pocket_center, compute_bbox_size,
+    extract_pocket_pdb, compute_pocket_center,
     parse_site_multichain, site_pairs_chains,
 )
 from mol_scoring import (
     rank_molecules, compute_pocket_fit, write_rankings_csv, compute_diversity,
 )
 from generate_molecules import (
-    plot_mol_dashboard, copy_top_molecules, TOOL_COLORS,
+    plot_mol_dashboard, copy_top_molecules,
 )
 
 
@@ -332,17 +327,19 @@ Examples:
         if not rd.exists():
             sys.exit(f"ERROR: results directory not found: {rd}")
 
-    # Parse weights (3, 4, or 5 floats).
-    # 3 → (vina, qed, sa) + fit=0 + aff=args.boltz_affinity_weight
-    # 4 → (vina, qed, sa, fit) + aff=args.boltz_affinity_weight
-    # 5 → (vina, qed, sa, fit, aff)  — overrides --boltz_affinity_weight
+    # Parse weights (3, 4, or 5 floats). Rescale base weights by (1 - w_aff) when
+    # --boltz_affinity_weight is appended to 3 or 4 weights so total sums to 1.0.
     w_parts = args.score_weights.split(",")
     if len(w_parts) == 3:
         wv, wq, ws = (float(w) for w in w_parts)
-        weights = (wv, wq, ws, 0.0, args.boltz_affinity_weight)
+        wa = float(args.boltz_affinity_weight)
+        scale = max(0.0, 1.0 - wa) if wa > 0 else 1.0
+        weights = (wv * scale, wq * scale, ws * scale, 0.0, wa)
     elif len(w_parts) == 4:
         wv, wq, ws, wf = (float(w) for w in w_parts)
-        weights = (wv, wq, ws, wf, args.boltz_affinity_weight)
+        wa = float(args.boltz_affinity_weight)
+        scale = max(0.0, 1.0 - wa) if wa > 0 else 1.0
+        weights = (wv * scale, wq * scale, ws * scale, wf * scale, wa)
     elif len(w_parts) == 5:
         weights = tuple(float(w) for w in w_parts)
     else:
@@ -394,21 +391,13 @@ Examples:
     pocket_dir = out_dir / "pocket"
     pocket_dir.mkdir(parents=True, exist_ok=True)
 
+    pocket_out = str(pocket_dir / "pocket.pdb")
     pocket_pdb = extract_pocket_pdb(
         str(target_path), site_pairs,
-        distance_cutoff=args.pocket_dist)
-
-    pocket_out = str(pocket_dir / "pocket.pdb")
-    import shutil
-    shutil.copy2(pocket_pdb, pocket_out)
-    pocket_pdb = pocket_out
+        distance_cutoff=args.pocket_dist,
+        out_path=pocket_out)
 
     center = compute_pocket_center(str(target_path), site_pairs)
-    bbox_size = compute_bbox_size(str(target_path), site_pairs)
-    bbox_cap = 25.0 if is_multichain else 20.0
-    if bbox_size > bbox_cap:
-        bbox_size = bbox_cap
-
     log(f"Pocket center: ({center[0]:.2f}, {center[1]:.2f}, {center[2]:.2f})")
 
     # ── Collect molecules ────────────────────────────────────────────────
@@ -495,7 +484,9 @@ Examples:
         + (" (initial, for top-N pick)" if args.boltz_affinity else ""))
     log(f"{'─' * 50}")
 
-    ranked = rank_molecules(all_mols, weights=weights, pocket_pdb=pocket_pdb)
+    # Use 4-term weights for initial ranking when Boltz-2 affinity hasn't run yet
+    init_weights = weights[:4] if args.boltz_affinity else weights
+    ranked = rank_molecules(all_mols, weights=init_weights, pocket_pdb=pocket_pdb)
 
     # ── Boltz-2 affinity rescoring ───────────────────────────────────────
     if args.boltz_affinity:
@@ -540,7 +531,7 @@ Examples:
         tool_mols = [Chem.MolFromSmiles(s) for s in tool_smiles if s]
         tool_mols = [m for m in tool_mols if m is not None]
         if len(tool_mols) >= 2:
-            div = compute_diversity(tool_mols)
+            div = compute_diversity(tool_mols[:200])  # cap O(N^2) Tanimoto loop for large libraries
             log(f"  {tool} diversity (Tanimoto): {div:.3f}")
 
     # ── Write outputs ────────────────────────────────────────────────────

@@ -4,7 +4,7 @@
 
 Design protein binders without writing code.
 
-ProteaFlow runs ten generative AI tools, validates every design, and ranks the best candidates — all through a simple web interface built for research labs.
+ProteaFlow runs eleven generative AI tools (8 protein binder generators + 3 small-molecule SBDD generators), validates every design, and judges candidates across 6 orthogonal axes — all through a simple web interface or CLI built for research labs.
 
 🌐 **[Visit the ProteaFlow landing page →](https://mas-gu.github.io/binderflow/)**
 
@@ -29,12 +29,12 @@ ProteaFlow runs ten generative AI tools, validates every design, and ranks the b
 
 Given a target protein PDB and a binding site, the pipeline:
 
-1. **Generates** binder candidates using up to 7 design tools in parallel
-2. **Validates** all designs with ESMFold (fast fold quality filter) and Boltz-2 (uniform cross-tool scoring with site pocket constraint)
-3. **Scores** interfaces with Rosetta
-4. **Ranks** all designs by combined score (pLDDT + iPTM + dG)
-5. **Filters** off-site binders and designs predicted to poorly perform
-6. **Outputs** ranked structures, PyMOL scripts, dashboard plots, and PLIP reports
+1. **Generates** binder candidates using up to 8 design tools in parallel
+2. **Validates** all designs with ESMFold (fast fold quality filter) and Boltz-2 (uniform cross-tool scoring with site pocket constraint, plus free SOTA PAE metrics `ipSAE_min`, `LIS`, `actifpTM`, and `pDockQ2`)
+3. **Scores** interfaces with Rosetta (dG, Sc, H-bonds, buried unsats, packstat, binder-only SAP) and NetSolP solubility
+4. **Judges** every design across 6 orthogonal axes (Interface Confidence, Epitope Precision, Fold Stability, Interface Physics, Developability & Sequence Liabilities, Biological Context) with explicit `PASS/WARN/FAIL` gates, non-dominated Pareto fronts, and Quality-Diversity plate selection
+5. **Filters** off-site binders, sequence liabilities, and designs predicted to perform poorly
+6. **Outputs** ranked structures, `judgement.csv`, `scorecard.json`, `plate_selection.csv`, PyMOL scripts, dashboard plots, and structured PLIP reports
 
 ## Design Tools
 
@@ -43,6 +43,7 @@ Given a target protein PDB and a binding site, the pipeline:
 | [RFdiffusion](https://github.com/RosettaCommons/RFdiffusion) | Backbone diffusion | Backbone + LigandMPNN sequences | Watson et al., Nature 2023 |
 | [BoltzGen](https://github.com/HannesStark/boltzgen) | Full-atom diffusion | Full-atom binder structures | Stark et al., 2025 |
 | [BindCraft](https://github.com/martinpacesa/BindCraft) | AF2-guided optimization | Iterative sequence design | Pacesa et al., 2024 |
+| [BindCraft2](https://github.com/martinpacesa/BindCraft) | AF2/MPNN v2 optimization | High-throughput iterative design | Pacesa et al., 2025 |
 | [PXDesign](https://github.com/bytedance/PXDesign) | DiT diffusion + AF2-IG | Backbone + sequence + validation | ByteDance, 2024 |
 | [Proteina](https://github.com/NVIDIA-Digital-Bio/proteina/) | Flow-based backbone | Unconditional backbones + ProteinMPNN | NVIDIA, 2024 |
 | [Proteina Complexa](https://github.com/NVIDIA-Digital-Bio/proteina-complexa) | Flow-based full-atom | Target-conditioned binder design | NVIDIA, ICLR 2026 |
@@ -59,6 +60,7 @@ ProteaFlow can be used via the **command line** or the **web interface**. Both r
 | **Monitor** | Terminal output / log files | Live log streaming + progress sidebar |
 | **View results** | PyMOL scripts + CSV | Interactive plots, 3D viewer, filters |
 | **Rerank** | `python rerank_binders.py ...` | Browser form with presets |
+| **CPU Judgement** | `python judge_binders.py ...` | Multi-Axis Judgement tab + Plate CSV/FASTA export |
 | **GPU management** | `CUDA_VISIBLE_DEVICES=N` | GPU dashboard + auto-assignment |
 | **Multi-user** | N/A | Username login + project organization |
 
@@ -84,7 +86,8 @@ ProteaFlow can be used via the **command line** or the **web interface**. Both r
 
 ```bash
 conda activate boltz
-uvicorn proteaflow.web.app:app --host 0.0.0.0 --port 8080
+uvicorn web.app:app --host 0.0.0.0 --port 8080
+# or use ./run_server.sh
 ```
 
 Open `http://localhost:8080/`, log in with your name, create a project, and launch a job from the browser.
@@ -108,7 +111,7 @@ CUDA_VISIBLE_DEVICES=0 python generate_binders.py \
     --out_dir ./output/
 ```
 
-CLI results can be viewed in the web interface by registering the output directory, or explored with the PyQt6 desktop browser (`python -m proteaflow.binder_browser --results_dir ./output/`).
+CLI results can be viewed in the web interface by registering the output directory, or evaluated via the CPU multi-axis judgement CLI (`python judge_binders.py --results_dir ./output/ --profile minibinder_default`).
 
 ## Installation
 
@@ -140,6 +143,7 @@ Each tool runs in its own isolated conda environment. Install each tool followin
 | LigandMPNN | `mpnn` | [GitHub](https://github.com/dauparas/LigandMPNN) |
 | BoltzGen | `boltzgen` (prefix env) | [GitHub](https://github.com/HannesStark/boltzgen) |
 | BindCraft | `BindCraft` (capital B, C) | [GitHub](https://github.com/martinpacesa/BindCraft) |
+| BindCraft2 | `bindcraft2` | [GitHub](https://github.com/martinpacesa/BindCraft) |
 | PXDesign | `pxdesign` | [GitHub](https://github.com/bytedance/PXDesign) |
 | Proteina | `proteina_env` (prefix env) | [GitHub](https://github.com/NVIDIA-Digital-Bio/proteina/) |
 | Proteina Complexa | UV venv (not conda) | [GitHub](https://github.com/NVIDIA-Digital-Bio/proteina-complexa) |
@@ -158,9 +162,9 @@ Each tool runs in its own isolated conda environment. Install each tool followin
 Set environment variables to point to your tool installations:
 
 ```bash
-# Required: base directories
-export BINDER_SOFTWARE_DIR="$HOME/data/software"
-export BINDER_WEIGHTS_DIR="$HOME/data/weights"
+# Required: copy config.example.yaml -> config.yaml, or set env vars:
+export PROTEAFLOW_SOFTWARE_DIR="$HOME/data/software"   # legacy BINDER_SOFTWARE_DIR also supported
+export PROTEAFLOW_WEIGHTS_DIR="$HOME/data/weights"     # legacy BINDER_WEIGHTS_DIR also supported
 
 # Optional: override individual tool paths
 export RFDIFFUSION_DIR="$HOME/data/software/RFdiffusion"
@@ -393,13 +397,21 @@ Core scoring columns plus per-filter metrics:
 |--------|-------------|
 | `combined_score` | Weighted score (pLDDT + iPTM + dG - penalties) |
 | `boltz_iptm` | Boltz-2 interface predicted TM-score |
+| `boltz_ipsae_min` | Dunbrack/Overath minimum directional ipSAE (free CPU SOTA predictor from PAE) |
+| `boltz_lis` | Local Interaction Score (mean `1 - PAE/12` over PAE < 12 Å pairs) |
+| `boltz_actifptm` | pLDDT-weighted interface active pTM |
+| `ipsae_x_dg_dsasa` | Overath et al. (2025) combined predictor (`boltz_ipsae_min × rosetta_dg_dsasa`) |
 | `esmfold_plddt` | ESMFold binder pLDDT (0-100) |
 | `rosetta_dG` | Rosetta interface binding energy |
 | `rosetta_sc` | Rosetta shape complementarity (0-1) |
-| `rosetta_sap` | Surface aggregation propensity (lower = less aggregation-prone) |
+| `rosetta_sap` | Binder-only surface aggregation propensity (lower = less aggregation-prone) |
 | `refolding_rmsd` | CA RMSD: ESMFold binder vs Boltz-2 binder |
 | `netsolp_solubility` | NetSolP predicted E.coli solubility (0-1, higher = more soluble) |
-| `pDockQ` | PAE-based docking quality (pDockQ2, Zhu 2023). Uses interface PAE + pLDDT (browser-only, computed on load) |
+| `pDockQ` | PAE-based docking quality (pDockQ2, Zhu 2023) from mean interface PAE + interface pLDDT |
+| `liability_score` | Sequence developability cleanliness (0-1; Cys, deamidation, isomerization, N-glycan, poly-charge, hydrophobic runs) |
+| `plip_hbonds` / `plip_site_hbonds` | Structured H-bond / salt-bridge / hydrophobic counts parsed from PLIP XML |
+| `judgement_score` / `judgement_verdict` | 6-axis conservative composite score & explicit `PASS`/`WARN`/`INCOMPLETE`/`FAIL` verdict |
+| `pareto_front` | NSGA-II non-dominated Pareto front rank (`1` = Pareto optimal) |
 | `site_interface_fraction` | SIF: binder interface at site / total interface |
 | `site_contact_fraction` | Site residues contacted / total site residues |
 | `site_centroid_dist_CA` | Binder interface centroid to site CA centroid (A) |
@@ -602,7 +614,7 @@ Each molecule in `rankings.csv` includes:
 
 **Physicochemical:** Chemical formula, MW, heavy atoms, rotatable bonds, HBD, HBA, TPSA, molar refractivity, Fsp3, LogP
 
-**Medicinal chemistry:** Lipinski rule (pass/fail), Veber rule (pass/fail), Lipinski violations, QED (druglikeness), SA score (synthesis complexity)
+**Medicinal chemistry:** Lipinski rule (pass/fail), Veber rule (pass/fail), Lipinski violations, RDKit PAINS & Brenk structural alerts (`pains_alert`, `brenk_alert`, `medchem_alerts_count`), QED (druglikeness), SA score (synthesis complexity)
 
 ### Molecule Output Structure
 
@@ -639,8 +651,8 @@ Each molecule in `rankings.csv` includes:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `BINDER_SOFTWARE_DIR` | `~/data/software` | Base directory for all tool installations |
-| `BINDER_WEIGHTS_DIR` | `~/data/weights` | Base directory for model weights |
+| `PROTEAFLOW_SOFTWARE_DIR` / `BINDER_SOFTWARE_DIR` | `~/data/software` | Base directory for all tool installations |
+| `PROTEAFLOW_WEIGHTS_DIR` / `BINDER_WEIGHTS_DIR` | `~/data/weights` | Base directory for model weights |
 | `RFDIFFUSION_DIR` | `{SOFTWARE}/RFdiffusion` | RFdiffusion installation |
 | `RFDIFFUSION_CKPT` | `{WEIGHTS}/rfdiffusion/Complex_base_ckpt.pt` | RFdiffusion checkpoint |
 | `LIGANDMPNN_DIR` | `{SOFTWARE}/LigandMPNN` | LigandMPNN installation |
@@ -665,6 +677,7 @@ Each molecule in `rankings.csv` includes:
 | `mpnn` | LigandMPNN + ProteinMPNN | PyTorch |
 | `boltzgen` (prefix) | BoltzGen | PyTorch (needs `MKL_THREADING_LAYER=GNU`) |
 | `BindCraft` | BindCraft | JAX, AlphaFold2 |
+| `bindcraft2` | BindCraft2 | JAX, AlphaFold2 v2 |
 | `pxdesign` | PXDesign | PyTorch (needs `LAYERNORM_TYPE=torch`) |
 | `proteina_env` (prefix) | Proteina | PyTorch |
 | `esmfold` | ESMFold | PyTorch, transformers, esm |
@@ -679,10 +692,10 @@ Browser-based interface for the full pipeline lifecycle: launch, monitor, analyz
 
 ```bash
 conda activate boltz
-uvicorn proteaflow.web.app:app --host 0.0.0.0 --port 8080
+uvicorn web.app:app --host 0.0.0.0 --port 8080
 
 # Background mode
-nohup uvicorn proteaflow.web.app:app --host 0.0.0.0 --port 8080 > /tmp/proteaflow_server.log 2>&1 &
+nohup uvicorn web.app:app --host 0.0.0.0 --port 8080 > /tmp/proteaflow_server.log 2>&1 &
 ```
 
 ### Features
@@ -695,8 +708,9 @@ nohup uvicorn proteaflow.web.app:app --host 0.0.0.0 --port 8080 > /tmp/proteaflo
 - Live monitoring — SSE log streaming, per-tool progress sidebar, elapsed time
 - Cancel — kills full process tree (BoltzGen, BindCraft, conda subprocesses)
 
-**Results browser (replaces desktop PyQt6 app):**
-- Rankings table — AG Grid with sortable/filterable columns, color gradients, pDockQ + tier
+**Results browser:**
+- Rankings table — AG Grid with sortable/filterable columns, dynamic **Column Chooser** exposing all CSV columns, color gradients, pDockQ + tier
+- **Multi-Axis Judgement tab** — live 6-axis scorecard (`PASS`/`WARN`/`INCOMPLETE`/`FAIL`), failed-gate badges, Pareto fronts, Quality-Diversity plate preview, click-to-inspect in 3D, and one-click **Export Plate CSV / FASTA**
 - Scatter plots — 13 presets + custom axes, colored by tool, click to select design
 - Radar chart — 8-axis developability profile (iPTM, Sc, RMSD, pDockQ, KE, SAP, solubility, SIF) with tier/tool/top-10 background modes
 - Tool comparison — box plots, histograms, score vs length per tool
@@ -712,63 +726,33 @@ nohup uvicorn proteaflow.web.app:app --host 0.0.0.0 --port 8080 > /tmp/proteaflo
 - Database stored locally per machine at `/tmp/proteaflow/<hostname>/proteaflow.db`
 - Multi-machine support — same codebase on shared storage, independent DBs
 
-## Desktop Browser (alternative)
+## Multi-Axis Judgement CLI (`judge_binders.py`)
 
-PyQt6 desktop application with the same analysis features as the web results browser. Useful when you prefer a native app or are working locally without a web server.
-
-```bash
-pip install PyQt6 matplotlib pandas numpy
-python -m proteaflow.binder_browser --results_dir ./output/
-```
-
-### Features
-
-- **Rankings table** — sortable, filterable, click to select design
-- **Scatter plots** — 15 presets (iPTM vs SIF, Score vs Length, Structure × Docking, etc.) + custom axes
-- **Tool comparison** — per-tool box plots, overlaid histograms, score vs length by tool
-- **Radar chart** — multi-axis developability profile with 8 axes:
-
-| Axis | Metric | Good value |
-|------|--------|-----------|
-| Binding | iPTM | > 0.8 |
-| Structure | Shape complementarity (Sc) | > 0.55 |
-| Stability | Refolding RMSD | < 2.5 Å |
-| Interface | Mean interface PAE | < 10 Å |
-| Low K+E | Interface K+E fraction | < 25% |
-| Low Aggregation | SAP score | < 80 |
-| Solubility | NetSolP (E.coli) | > 0.7 |
-| Site Focus | SIF | > 0.5 |
-
-- **Design detail** — rank navigation dropdown, all score cards, sequence, SS composition
-- **Tier classification** — Top 7.5% = Tier 1, next 17.5% = Tier 2, rest = Tier 3
-- **Adaptive radar normalization** — threshold-anchored (RMSD, PAE, KE, SIF, Sc) and data-driven (SAP) scaling for meaningful visual discrimination
-- **Dark theme** — modern dark UI with matching matplotlib plots
-- **Scores guide** — "? Scores Guide" button explains each radar axis
-
-### Radar modes
-
-| Mode | Shows |
-|------|-------|
-| None (design only) | Empty grid + selected design overlay |
-| Tiers | Tier 1/2/3 median profiles |
-| Tools | Per-tool median profiles |
-| Top 10 vs All | Top 10 ranked vs all designs |
-
-Select individual designs via rank dropdown, text search (with autocomplete), or clicking in the rankings table / scatter plot.
-
-### Dependencies
+Evaluate any completed run across 6 orthogonal validation axes (Interface Confidence, Epitope Precision, Fold Stability, Interface Physics, Developability, and Biological Context — cross-reactivity, ortholog retention & pH selectivity), backfill free SOTA PAE metrics (`ipSAE_min`, `LIS`, `actifpTM`, `pDockQ2`, `ipSAE × dG/dSASA`), scan sequence liabilities, parse PLIP XML interactions, compute non-dominated Pareto fronts, and select a diverse Quality-Diversity experimental plate — all on CPU:
 
 ```bash
-pip install PyQt6 matplotlib pandas numpy
+python judge_binders.py --results_dir ./output/ --profile minibinder_default --plate_size 48
 ```
 
-### Developability predictions
+This writes `judgement.csv`, `scorecard.json`, and `plate_selection.csv` to `--results_dir`. The same multi-axis scorecard, Pareto fronts, and one-click Plate CSV/FASTA export are also available live in the web results browser (**Multi-Axis Judgement** tab).
+
+*(Note: the legacy PyQt6 `binder_browser` desktop app has been retired in favor of the FastAPI web interface and `proteaflow.judgement`.)*
+
+### Running Unit Tests (Pure Stdlib, No GPU Required)
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+### Developability & Judgement Predictions
 
 | Prediction | Tool | When computed |
 |-----------|------|--------------|
-| SAP (aggregation) | Rosetta InterfaceAnalyzerMover | During Rosetta scoring step |
-| Solubility | [NetSolP](https://github.com/tvinet/NetSolP-1.0) (ESM-based, ONNX) | During reranking (runs in esmfold env) |
-| pDockQ | Sigmoid of iPTM × iPLDDT (pDockQ2 formula) | On load in browser |
+| `ipSAE_min`, `LIS`, `actifpTM`, `pDockQ2` | `proteaflow.judgement.pae_metrics` | Automatically during Boltz-2 validation & `judge_binders.py` (CPU) |
+| Sequence liabilities (Cys, NG/DG, N-glycan, GRAVY, pI) | `proteaflow.judgement.liabilities` | Automatically during ranking & `judge_binders.py` (CPU) |
+| SAP (binder-only aggregation) | Rosetta `InterfaceAnalyzerMover` (`ChainSelector`) | During Rosetta scoring step |
+| Solubility | [NetSolP](https://github.com/tvinet/NetSolP-1.0) (ESM-based, ONNX) | During reranking (runs in `esmfold` env) |
+| pH selectivity / Cross-reactivity / Ortholog retention | `ph_scoring.py`, `crossreactivity_filter.py`, `ortholog_cofold.py` | Merged via `judge_binders.py --ph_csv / --crossreact_csv / --ortholog_csv` |
 
 NetSolP requires ONNX models downloaded from [DTU](https://services.healthtech.dtu.dk/services/NetSolP-1.0/) and `onnxruntime` + `fair-esm` in the esmfold conda env.
 

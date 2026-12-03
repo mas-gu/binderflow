@@ -121,31 +121,34 @@ def write_chains(pdb_path, chains, out_path):
 
 def load_residues(pdb_path, chains=None):
     """{(chain, resnum): {'name':3-letter, 'atoms':{atomname: (x,y,z)}}} for ATOM records."""
+    from proteaflow.structure import is_hydrogen_atom
     out = {}
-    for line in open(pdb_path):
-        if not line.startswith("ATOM"):
-            continue
-        alt = line[16]
-        if alt not in (" ", "A"):
-            continue
-        ch = line[21]
-        if chains and ch not in chains:
-            continue
-        rn = line[17:20].strip()
-        if rn not in THREE2ONE:
-            continue
-        try:
-            num = int(line[22:26])
-        except ValueError:
-            continue
-        if line[26].strip():                      # insertion code: skip, ambiguous numbering
-            continue
-        name = line[12:16].strip()
-        if name.startswith("H") or line[76:78].strip() == "H":
-            continue
-        key = (ch, num)
-        e = out.setdefault(key, {"name": rn, "atoms": {}})
-        e["atoms"][name] = (float(line[30:38]), float(line[38:46]), float(line[46:54]))
+    with open(pdb_path) as fh:
+        for line in fh:
+            if not line.startswith("ATOM"):
+                continue
+            alt = line[16]
+            if alt not in (" ", "A"):
+                continue
+            ch = line[21]
+            if chains and ch not in chains:
+                continue
+            rn = line[17:20].strip()
+            if rn not in THREE2ONE:
+                continue
+            try:
+                num = int(line[22:26])
+            except ValueError:
+                continue
+            if line[26].strip():                      # insertion code: skip, ambiguous numbering
+                continue
+            name = line[12:16].strip()
+            elem = line[76:78].strip() if len(line) >= 78 else ""
+            if is_hydrogen_atom(name, elem):
+                continue
+            key = (ch, num)
+            e = out.setdefault(key, {"name": rn, "atoms": {}})
+            e["atoms"][name] = (float(line[30:38]), float(line[38:46]), float(line[46:54]))
     return out
 
 
@@ -351,6 +354,7 @@ def score_complex(complex_path, binder_chain="B", target_chain="A",
         "n_rejected_pka": 0, "rejected_pka": [], "dominant_fraction": float("nan"),
         "top_contributors": [], "error": None,
     }
+    own_tmp = workdir is None
     tmp = Path(workdir or tempfile.mkdtemp(prefix="ph_scoring_"))
     tmp.mkdir(parents=True, exist_ok=True)
     try:
@@ -372,18 +376,22 @@ def score_complex(complex_path, binder_chain="B", target_chain="A",
         iface = bi | ti
         res_out["n_interface_res"] = len(iface)
         res_out["n_his_interface"] = sum(1 for k in iface if res[k]["name"] == "HIS")
-        pairs = [p for p in switch_pairs(res, binder_chain, target_chain)]
+        pairs = switch_pairs(res, binder_chain, target_chain)
         res_out["switch_pairs"] = pairs
         res_out["n_switch_his"] = len({p["his"] for p in pairs})
         res_out["n_switch_binder_his"] = len({p["his"] for p in pairs if p["kind"] == "binder_his"})
         res_out["n_switch_target_his"] = len({p["his"] for p in pairs if p["kind"] == "target_his"})
 
+        # Symmetric filtering: keep ONLY [target_chain, binder_chain] ATOM records in cxpdb
+        # so extra chains / HETATMs cannot contaminate bound vs free SASA or PROPKA dG.
+        cxpdb = tmp / "complex_clean.pdb"
         bpdb, tpdb = tmp / "binder.pdb", tmp / "target.pdb"
+        write_chains(pdb, [target_chain, binder_chain], cxpdb)
         write_chains(pdb, [binder_chain], bpdb)
         write_chains(pdb, [target_chain], tpdb)
 
         try:
-            bur = his_burial(pdb, bpdb, tpdb, binder_chain, target_chain)
+            bur = his_burial(cxpdb, bpdb, tpdb, binder_chain, target_chain)
             hb = [v["d_rsa"] for k, v in bur.items()
                   if k in res and res[k]["name"] == "HIS" and k in iface]
             res_out["his_burial_max"] = round(max(hb), 3) if hb else float("nan")
@@ -393,18 +401,13 @@ def score_complex(complex_path, binder_chain="B", target_chain="A",
         if skip_propka:
             return res_out
 
-        # ---- PROPKA linkage term
-        pc, err_c = propka_pkas(pdb)
+        # ---- PROPKA linkage term (always compute per-complex apo target so rotamer shifts match)
+        pc, err_c = propka_pkas(cxpdb)
         if err_c:
             res_out["error"] = f"propka(complex): {err_c}"
             return res_out
         pb, err_b = propka_pkas(bpdb)
-        if target_pka_cache is not None and "pka" in target_pka_cache:
-            pt, err_t = target_pka_cache["pka"], None
-        else:
-            pt, err_t = propka_pkas(tpdb)
-            if target_pka_cache is not None and not err_t:
-                target_pka_cache["pka"] = pt
+        pt, err_t = propka_pkas(tpdb)
         if err_b or err_t:
             res_out["error"] = f"propka(free): {err_b or err_t}"
             return res_out
@@ -425,6 +428,10 @@ def score_complex(complex_path, binder_chain="B", target_chain="A",
             res_out["dominant_fraction"] = round(abs(contrib[0]["kcal"]) / abs(sel), 2)
     except Exception as e:                                   # noqa: BLE001
         res_out["error"] = f"{type(e).__name__}: {e}"
+    finally:
+        if own_tmp and tmp.exists():
+            import shutil as _sh
+            _sh.rmtree(tmp, ignore_errors=True)
     return res_out
 
 
@@ -482,8 +489,8 @@ def main():
         epilog="Positive ph_selectivity_kcal = binds more tightly at the LOW pH.")
     ap.add_argument("--complex", help="one complex structure (.pdb or .cif)")
     ap.add_argument("--results_dir", help="score every complex under a pipeline run dir")
-    ap.add_argument("--glob", default="top_designs/*.pdb",
-                    help="pattern under --results_dir (default: top_designs/*.pdb)")
+    ap.add_argument("--glob", default="top_designs/rank*.cif",
+                    help="pattern under --results_dir (default: top_designs/rank*.cif; falls back to rank*.pdb)")
     ap.add_argument("--binder_chain", default="B")
     ap.add_argument("--target_chain", default="A")
     ap.add_argument("--ph_low", type=float, default=PH_LOW_DEFAULT)
@@ -505,6 +512,8 @@ def main():
         targets = [Path(args.complex)]
     elif args.results_dir:
         targets = sorted(Path(args.results_dir).glob(args.glob))
+        if not targets and args.glob == "top_designs/rank*.cif":
+            targets = sorted(Path(args.results_dir).glob("top_designs/rank*.pdb"))
         if not targets:
             print(f"ERROR: no structures matched {args.results_dir}/{args.glob}", file=sys.stderr)
             return 1

@@ -1,12 +1,13 @@
 """HTML page routes (Jinja2 templates)."""
 
 import json
-import os
 from pathlib import Path
 
-from fastapi import APIRouter, Request, Form
+from fastapi import APIRouter, Request, Form, HTTPException
 from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
+
+from proteaflow.judgement.registry import AXIS_DEFINITIONS, TASK_PROFILES
 
 from ..config import (
     TEMPLATES_DIR, TOOL_COLORS, TOOL_DESCRIPTIONS, DEFAULT_TOOLS,
@@ -77,11 +78,8 @@ async def logout():
 
 @router.get("/")
 async def index(request: Request):
-    username = _get_username(request)
     # Check for stale jobs on every dashboard load (lightweight PID check)
     await _check_stale_jobs()
-    # Local jobs for GPU status + active monitoring
-    local_jobs = await database.list_jobs(limit=50)
     running = await database.list_jobs(status="running")
     gpus = query_gpus()
     for gpu in gpus:
@@ -141,7 +139,9 @@ async def launch(request: Request):
 
 @router.get("/monitor/{job_id}")
 async def monitor(request: Request, job_id: str):
-    job = await database.get_job(job_id)
+    job = await database.get_job_any_machine(job_id)
+    if not job:
+        raise HTTPException(404, "Job not found")
     return _render(request, "monitor.html", {
         "job": job,
         "tool_colors": TOOL_COLORS,
@@ -324,10 +324,14 @@ def _results_binder(request: Request, job: dict):
     ]
 
     tool_metrics = [
-        "combined_score", "boltz_iptm", "boltz_binder_plddt", "esmfold_plddt",
-        "rosetta_dG", "boltz_site_mean_pae", "boltz_mean_interface_pae", "rosetta_sc",
-        "site_interface_fraction", "refolding_rmsd",
-        "interface_KE_fraction", "binder_helix_frac", "binder_sheet_frac",
+        "judgement_score", "combined_score", "boltz_ipsae_min", "boltz_lis",
+        "boltz_iptm", "boltz_binder_plddt", "esmfold_plddt",
+        "rosetta_dG", "rosetta_dg_dsasa", "rosetta_sc", "rosetta_bunsats",
+        "rosetta_sap", "netsolp_solubility",
+        "boltz_site_mean_pae", "boltz_mean_interface_pae",
+        "site_interface_fraction", "refolding_rmsd", "binder_rg_ratio",
+        "interface_KE_fraction", "liability_score",
+        "binder_helix_frac", "binder_sheet_frac",
     ]
 
     return _render(request, "results.html", {
@@ -339,6 +343,10 @@ def _results_binder(request: Request, job: dict):
         "default_columns_json": json.dumps(DEFAULT_COLUMNS),
         "radar_axes_json": json.dumps(radar_axes),
         "tool_metrics_json": json.dumps(tool_metrics),
+        "judgement_axes_json": json.dumps(AXIS_DEFINITIONS),
+        "judgement_profiles_json": json.dumps(
+            {k: {"label": v["label"], "description": v["description"]} for k, v in TASK_PROFILES.items()}
+        ),
     })
 
 

@@ -41,6 +41,7 @@ conda_envs:
   mpnn: mpnn                             # LigandMPNN / ProteinMPNN
   boltzgen: boltzgen                     # BoltzGen (prefix env)
   bindcraft: BindCraft                   # BindCraft (capital B, C)
+  bindcraft2: bindcraft2                 # BindCraft2
   pxdesign: pxdesign                     # PXDesign
   proteina: proteina_env                 # Proteina (prefix env)
   esmfold: esmfold                       # ESMFold validation

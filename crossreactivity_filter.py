@@ -41,70 +41,35 @@ import json
 import sys
 from pathlib import Path
 
-THREE2ONE = {"ALA": "A", "ARG": "R", "ASN": "N", "ASP": "D", "CYS": "C", "GLN": "Q",
-             "GLU": "E", "GLY": "G", "HIS": "H", "ILE": "I", "LEU": "L", "LYS": "K",
-             "MET": "M", "PHE": "F", "PRO": "P", "SER": "S", "THR": "T", "TRP": "W",
-             "TYR": "Y", "VAL": "V", "MSE": "M"}
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from proteaflow.structure import (
+    AA3_TO_1 as THREE2ONE,
+    align_complex_resnums_to_target,
+    load_chain_residues,
+)
+
 CONTACT_CUT = 4.5
 
 
 def read_fasta(path):
     seq = []
-    for line in open(path):
-        if not line.startswith(">"):
-            seq.append(line.strip())
+    with open(path) as fh:
+        for line in fh:
+            if not line.startswith(">"):
+                seq.append(line.strip())
     return "".join(seq)
 
 
-def as_pdb(path, _cache={}):
-    """Return a .pdb path for `path`, converting mmCIF with gemmi.
-
-    The pipeline writes top_designs/ as mmCIF, not PDB — a *.pdb glob over that
-    directory silently matches only the target copy and every design is skipped while
-    the run still reports success. Handle both suffixes here rather than relying on the
-    caller's glob being right.
-    """
-    import tempfile
-    path = Path(path)
-    if path.suffix.lower() not in (".cif", ".mmcif"):
-        return path
-    key = str(path.resolve())
-    if key in _cache:
-        return _cache[key]
-    import gemmi
-    st = gemmi.read_structure(str(path))
-    st.setup_entities()
-    st.shorten_chain_names()
-    d = Path(tempfile.mkdtemp(prefix="xreact_"))
-    out = d / (path.stem + ".pdb")
-    st.write_pdb(str(out))
-    _cache[key] = out
-    return out
-
-
 def pdb_chain(path, chain):
-    """{resnum: (resname1, {atom: xyz})} for one chain, ordered by residue number."""
-    path = as_pdb(path)
+    """{resnum: (resname1, {atom: xyz})} for one chain from PDB or mmCIF (no temp leaks)."""
+    raw = load_chain_residues(path, chain, heavy_only=True)
     out = {}
-    for line in open(path):
-        if not line.startswith("ATOM") or line[21] != chain:
-            continue
-        if line[16] not in (" ", "A"):
-            continue
-        rn = line[17:20].strip()
-        if rn not in THREE2ONE:
-            continue
-        try:
-            num = int(line[22:26])
-        except ValueError:
-            continue
-        if line[26].strip():
-            continue
-        name = line[12:16].strip()
-        if name.startswith("H") or line[76:78].strip() == "H":
-            continue
-        e = out.setdefault(num, [THREE2ONE[rn], {}])
-        e[1][name] = (float(line[30:38]), float(line[38:46]), float(line[46:54]))
+    for num, (rname, atoms) in raw.items():
+        if rname in THREE2ONE:
+            out[num] = [THREE2ONE[rname], atoms]
     return out
 
 
@@ -165,23 +130,36 @@ def species_diff(pdb_res, ref_seq, orth_seq):
     return out, offset, ident
 
 
-def footprint(complex_pdb, binder_chain, target_chain, cutoff=CONTACT_CUT):
-    """Target residue numbers contacted by the binder."""
+def footprint(complex_pdb, binder_chain, target_chain, cutoff=CONTACT_CUT,
+              target_seq=None, target_resnums=None):
+    """Target residue numbers contacted by the binder, mapped to canonical target PDB frame.
+
+    Boltz-2 / BoltzGen / PXDesign renumber output complexes from 1, whereas species_diff()
+    is indexed in the original target PDB frame. Mapping complex target resnums back to
+    target_resnums via sequence alignment prevents silent false-PASSes on renumbered CIFs.
+    """
     import numpy as np
     b = pdb_chain(complex_pdb, binder_chain)
     t = pdb_chain(complex_pdb, target_chain)
     if not b or not t:
         return None
     bc = np.asarray([c for v in b.values() for c in v[1].values()])
-    hit = set()
+    raw_hit = set()
     c2 = cutoff * cutoff
     for num, (_, atoms) in t.items():
         tc = np.asarray(list(atoms.values()))
         if not len(tc) or not len(bc):
             continue
         if ((tc[:, None, :] - bc[None, :, :]) ** 2).sum(-1).min() < c2:
-            hit.add(num)
-    return hit
+            raw_hit.add(num)
+
+    if target_seq and target_resnums:
+        c_nums = sorted(t.keys())
+        c_seq = "".join(t[n][0] for n in c_nums)
+        res_map = align_complex_resnums_to_target(c_seq, c_nums, target_seq, target_resnums)
+        if res_map:
+            return {res_map[n] for n in raw_hit if n in res_map}
+    return raw_hit
 
 
 def main():
@@ -195,7 +173,8 @@ def main():
     ap.add_argument("--binder_chain", default="B")
     ap.add_argument("--complex", help="one complex to screen")
     ap.add_argument("--results_dir", help="a run directory to screen")
-    ap.add_argument("--glob", default="top_designs/*.pdb")
+    ap.add_argument("--glob", default="top_designs/rank*.cif",
+                    help="pattern under --results_dir (default: top_designs/rank*.cif; falls back to rank*.pdb)")
     ap.add_argument("--contact_dist", type=float, default=CONTACT_CUT)
     ap.add_argument("--fail_on_conservative", action="store_true",
                     help="also fail a design for BLOSUM62-POSITIVE substitutions. Off by "
@@ -249,17 +228,28 @@ def main():
         designs = [Path(args.complex)]
     elif args.results_dir:
         designs = sorted(Path(args.results_dir).glob(args.glob))
+        if not designs and args.glob == "top_designs/rank*.cif":
+            designs = sorted(Path(args.results_dir).glob("top_designs/rank*.pdb"))
     else:
         ap.error("need --complex, --results_dir or --list_divergent")
     if not designs:
         print("ERROR: no design structures found", file=sys.stderr)
         return 1
 
+    t_nums = sorted(tres.keys())
+    t_seq = "".join(tres[n][0] for n in t_nums)
+
     rows = []
     for d in designs:
-        fp = footprint(d, args.binder_chain, args.target_chain, args.contact_dist)
+        fp = footprint(d, args.binder_chain, args.target_chain, args.contact_dist,
+                       target_seq=t_seq, target_resnums=t_nums)
         if fp is None:
-            rows.append({"design": d.name, "error": "chain missing", "passes": False})
+            rows.append({
+                "design": d.name, "n_contacts": 0, "n_divergent": 0,
+                "n_divergent_contacted": 0, "divergent_contacted": "",
+                "n_conservative_contacted": 0, "conservative_contacted": "",
+                "passes": False, "error": "chain missing",
+            })
             continue
         hit_div = sorted(n for n in fp if diff.get(n, {}).get("class") == "divergent")
         hit_con = sorted(n for n in fp if diff.get(n, {}).get("class") == "conservative")
@@ -267,6 +257,7 @@ def main():
         rows.append({
             "design": d.name,
             "n_contacts": len(fp),
+            "n_divergent": len(hit_div),
             "n_divergent_contacted": len(hit_div),
             "divergent_contacted": ",".join(f"{diff[n]['aa']}{n}>{diff[n]['ortholog']}" for n in hit_div),
             "n_conservative_contacted": len(hit_con),
@@ -288,9 +279,14 @@ def main():
         print(f"\n{npass}/{len(rows)} designs contact no divergent residue "
               f"(max_divergent={args.max_divergent})")
 
-    if args.out_csv:
+    if args.out_csv and rows:
+        fieldnames = [
+            "design", "n_contacts", "n_divergent", "n_divergent_contacted",
+            "divergent_contacted", "n_conservative_contacted",
+            "conservative_contacted", "passes", "error",
+        ]
         with open(args.out_csv, "w", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=list(rows[0]))
+            w = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
             w.writeheader()
             w.writerows(rows)
         print(f"wrote {args.out_csv}", file=sys.stderr)

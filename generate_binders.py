@@ -210,6 +210,11 @@ import matplotlib.gridspec as gridspec
 # Set BINDER_SOFTWARE_DIR and BINDER_WEIGHTS_DIR, or override individual paths.
 
 from config_loader import cfg
+from proteaflow.judgement.registry import TOOL_COLORS as _CANONICAL_TOOL_COLORS
+from proteaflow.judgement.pae_metrics import compute_all_pae_metrics as _compute_pae_sota
+from proteaflow.judgement.liabilities import scan_sequence_liabilities as _scan_liabilities
+from proteaflow.judgement.plip_features import parse_plip_xml as _parse_plip_xml
+from proteaflow.judgement.axes import evaluate_campaign as _evaluate_campaign
 
 _SOFTWARE_DIR = cfg.software_dir
 _WEIGHTS_DIR  = cfg.weights_dir
@@ -221,31 +226,13 @@ LIGANDMPNN_CKPT      = cfg.tool("ligandmpnn_ckpt",      "LIGANDMPNN_CKPT",      
 BINDCRAFT_DIR        = cfg.tool("bindcraft_dir",         "BINDCRAFT_DIR",         f"{_SOFTWARE_DIR}/BindCraft")
 BINDCRAFT2_DIR       = cfg.tool("bindcraft2_dir",        "BINDCRAFT2_DIR",        f"{_SOFTWARE_DIR}/BindCraft2")
 BOLTZGEN_BIN         = os.environ.get("BOLTZGEN_BIN",    os.path.join(cfg.conda_env_prefix("boltzgen") or cfg.conda_env("boltzgen"), "bin", "boltzgen"))
-PXDESIGN_DIR         = cfg.tool("pxdesign_dir",          "PXDESIGN_DIR",          f"{_SOFTWARE_DIR}/PXDesign")
 PROTEINA_DIR         = cfg.tool("proteina_dir",          "PROTEINA_DIR",          f"{_SOFTWARE_DIR}/Proteina")
 PROTEINA_CKPT        = cfg.tool("proteina_ckpt",         "PROTEINA_CKPT",        f"{_WEIGHTS_DIR}/proteina/proteina_v1.1_DFS_200M_tri.ckpt")
 PROTEINA_COMPLEXA_DIR  = cfg.tool("proteina_complexa_dir",  "PROTEINA_COMPLEXA_DIR")
 PROTEINA_COMPLEXA_VENV = cfg.tool("proteina_complexa_venv", "PROTEINA_COMPLEXA_VENV")
-RFD3_ENV             = cfg.conda_env("rfdiffusion3")
 RFD3_WEIGHTS         = cfg.tool("rfd3_weights",          "RFD3_WEIGHTS",         f"{_WEIGHTS_DIR}/foundry")
 
-TOOL_COLORS = {
-    # CANONICAL TOOL PALETTE — must stay identical to the copy in
-    # binder_browser/config.py. These two were SWAPPED for boltzgen/bindcraft
-    # (and differed for both proteina variants) until 2026-09-28, so
-    # dashboard.png and the browser's Scatter/Tools/Radar tabs coloured the same
-    # tool differently IN THE SAME WINDOW (dashboard_viewer.py renders the PNG
-    # next to those tabs). web/config.py re-exports the browser copy, so the web
-    # UI inherited the inversion too.
-    "rfdiffusion":        "#E53935",
-    "rfdiffusion3":       "#00BCD4",
-    "boltzgen":           "#43A047",
-    "bindcraft":          "#1E88E5",
-    "bindcraft2":         "#7CB342",
-    "pxdesign":           "#FB8C00",
-    "proteina":           "#8E24AA",
-    "proteina_complexa":  "#00897B",
-}
+TOOL_COLORS = dict(_CANONICAL_TOOL_COLORS)
 ALL_TOOLS = list(TOOL_COLORS)
 
 # Tools that produce their own iPTM scores natively (no Boltz-2 re-prediction needed)
@@ -436,7 +423,9 @@ def _collect_partial_output(tool, tool_dir, chain_id="A", target_seq=None):
                 #      colon (150 target + 69 binder), which is not a binder at all.
                 # Both only surfaced on --skip or a crash, so recovered designs were
                 # silently garbage.
-                best_seq, best_conf = None, -1.0
+                best_seq = None
+                best_conf = -1.0
+                best_nll = float("inf")
                 header = None
                 for line in fa.read_text().splitlines():
                     if line.startswith(">"):
@@ -444,17 +433,26 @@ def _collect_partial_output(tool, tool_dir, chain_id="A", target_seq=None):
                         continue
                     if not (header and line.strip()):
                         continue
-                    m = re.search(r"overall_confidence=([0-9.]+)", header)
-                    conf = float(m.group(1)) if m else -1.0   # template -> stays last
-                    if conf > best_conf:
-                        best_conf, best_seq = conf, line.strip()
+                    m_conf = re.search(r"overall_confidence=([0-9.]+)", header)
+                    if m_conf:
+                        conf = float(m_conf.group(1))
+                        if conf > best_conf:
+                            best_conf, best_seq = conf, line.strip()
+                    elif tool == "proteina" and "sample=" in header:
+                        # CA-only ProteinMPNN emits sample=..., score=<NLL> (lower is better)
+                        m_score = re.search(r"score=([0-9.]+)", header)
+                        if m_score:
+                            nll = float(m_score.group(1))
+                            if nll < best_nll:
+                                best_nll, best_seq = nll, line.strip()
                     header = None
-                if best_seq and best_conf >= 0:
+                if best_seq and (best_conf >= 0 or best_nll < float("inf")):
                     seq = best_seq.split(":")[-1] if ":" in best_seq else best_seq
                     if seq:
                         did = f"{tool}_{len(designs):04d}"
+                        nat = best_conf if best_conf >= 0 else round(math.exp(-best_nll), 4)
                         designs.append({"design_id": did, "binder_sequence": seq,
-                                        "native_score": best_conf})
+                                        "native_score": nat})
             except Exception:
                 continue
 
@@ -1335,6 +1333,7 @@ def run_rfdiffusion(target_path, chain_id, site_resnums, length_min, length_max,
     # RFdiffusion requires contiguous residue numbering. Auto-renumber if gaps.
     rf_target = str(target_path)
     rf_site_resnums = list(site_resnums)
+    old_to_new = {}
     if not dry_run:
         renum_path, old_to_new = _renumber_pdb_contiguous(
             str(target_path), chain_id, out_dir)
@@ -1350,15 +1349,15 @@ def run_rfdiffusion(target_path, chain_id, site_resnums, length_min, length_max,
     MAX_HOTSPOTS = 6
     rf_site = list(rf_site_resnums)
     if len(rf_site) > MAX_HOTSPOTS:
-        # Score each residue by chemical identity
-        # Build resnum → amino acid mapping from chain info
+        # Score each residue by chemical identity (map through old_to_new when renumbered)
         res_to_aa = {}
         if tchain:
             seq = tchain.get("sequence", "")
             res_list = tchain.get("residues", [])
             for i, rn in enumerate(res_list):
                 if i < len(seq):
-                    res_to_aa[rn] = seq[i]
+                    mapped_rn = old_to_new.get(rn, rn) if old_to_new else rn
+                    res_to_aa[mapped_rn] = seq[i]
 
         # Priority: charged/aromatic > polar > hydrophobic > Gly/Ala
         PRIORITY = {
@@ -1371,7 +1370,6 @@ def run_rfdiffusion(target_path, chain_id, site_resnums, length_min, length_max,
 
         # Pick ~5 residues with even spacing, prioritizing high-scoring ones
         n_pick = 5
-        scored = [(r, PRIORITY.get(res_to_aa.get(r, "A"), 1)) for r in rf_site]
 
         # Step 1: include first and last for spatial coverage, but swap
         # for a nearby higher-priority residue if available (±2 positions)
@@ -2493,79 +2491,6 @@ def run_bindcraft2(target_path, chain_id, site_resnums, length_min, length_max,
 
 # ── PXDesign ──────────────────────────────────────────────────────────────────
 
-def _fix_cif_entity_ids(cif_path):
-    """Fix gemmi-generated CIF to use numeric entity IDs (Protenix requirement).
-
-    gemmi often writes entity_id as chain letter ('A') and label_asym_id
-    as chain+'xp' ('Axp').  Protenix/PXDesign expects numeric entity IDs
-    (1, 2, …) and simple label_asym_id matching the chain name.
-
-    UNUSED — nothing calls this. It indexes _atom_site by POSITION
-    (`parts[6]`/`parts[7]`), which is safe ONLY because its input is always a
-    gemmi-written CIF with a known fixed column order. Do not copy the pattern:
-    mmCIF column order is producer-specific, and exactly this assumption made
-    four other readers in this module silently return garbage for BoltzGen,
-    PXDesign and BindCraft2 output. Use `_iter_struct_atoms()` instead.
-    """
-    import re
-    with open(cif_path, "r") as f:
-        lines = f.readlines()
-
-    # Build chain→numeric mapping from _entity.id rows
-    chain_to_num = {}
-    next_id = 1
-    new_lines = []
-    for line in lines:
-        # Fix _entity.id <chain> → _entity.id <num>
-        m = re.match(r"^(_entity\.id\s+)(\S+)", line)
-        if m:
-            chain = m.group(2)
-            if not chain.isdigit():
-                chain_to_num[chain] = str(next_id)
-                line = f"{m.group(1)}{next_id}\n"
-                next_id += 1
-
-        # Fix _entity_poly.entity_id, _struct_asym.entity_id
-        for tag in ("_entity_poly.entity_id", "_struct_asym.entity_id"):
-            m = re.match(rf"^({re.escape(tag)}\s+)(\S+)", line)
-            if m and m.group(2) in chain_to_num:
-                line = f"{m.group(1)}{chain_to_num[m.group(2)]}\n"
-
-        # Fix _struct_asym.id  Axp → A  (strip 'xp' suffix)
-        m = re.match(r"^(_struct_asym\.id\s+)(\S+)", line)
-        if m and m.group(2).endswith("xp"):
-            line = f"{m.group(1)}{m.group(2)[:-2]}\n"
-
-        # Detect loop_ block for _entity or _struct_asym (multi-row)
-        # Fix entity loop rows: <chain> polymer → <num> polymer
-        if re.match(r"^[A-Z]\s+polymer", line):
-            parts = line.split()
-            if parts[0] in chain_to_num:
-                parts[0] = chain_to_num[parts[0]]
-                line = " ".join(parts) + "\n"
-
-        # Fix struct_asym loop rows: Axp <chain> → A <num>
-        m = re.match(r"^(\S+xp)\s+([A-Z])\s*$", line)
-        if m and m.group(2) in chain_to_num:
-            asym = m.group(1)[:-2]  # strip xp
-            line = f"{asym} {chain_to_num[m.group(2)]}\n"
-
-        # Fix ATOM/HETATM lines
-        if line.startswith(("ATOM ", "HETATM ")):
-            parts = line.split()
-            # label_asym_id is column index 6 (0-based), label_entity_id is 7
-            if len(parts) >= 8:
-                if parts[6].endswith("xp"):
-                    parts[6] = parts[6][:-2]
-                if parts[7] in chain_to_num:
-                    parts[7] = chain_to_num[parts[7]]
-                line = " ".join(parts) + "\n"
-
-        new_lines.append(line)
-
-    with open(cif_path, "w") as f:
-        f.writelines(new_lines)
-
 
 def write_pxdesign_yaml(target_path, chain_id, site_resnums, length_min, length_max,
                         out_path):
@@ -3231,15 +3156,9 @@ def run_proteina_complexa(target_path, chain_id, site_resnums, length_min, lengt
     # + 90-res binder = 472). Drop to 1 for large inputs; keep 4 for normal range.
     target_len = len(get_chain_info(target_path).get(chain_id, {}).get("residues", []))
     total_n = target_len + length_max
-    # RTX 4000 Ada 20 GB (this host, bz-wg3-plm06): Complexa weights alone take ~16 GB,
-    # so batch_size=4 OOMs in pair-rep allocation even at N≈296 (see memory
-    # feedback_complexa_batch_size.md). Force 1 for any target size on this GPU.
-    # On A40 40 GB, restore the `1 if total_n > 340 else 4` rule.
-    pc_batch_size = 1
-    # VRAM guard: the best-of-n search co-runs the PyTorch flow model AND the JAX/AF2
-    # reward model on the same GPU. On <~23 GiB cards (e.g. RTX 4000 Ada 20 GB) the flow
-    # model at batch_size>1 leaves no room for JAX to init a GPU stream — AF2 reward fails
-    # every batch, then torch OOMs. Force batch_size=1 on small GPUs regardless of total_n.
+    # VRAM guard: best-of-n search co-runs PyTorch flow model + JAX/AF2 reward model.
+    # On <23 GiB GPUs (or total_n > 340), force batch_size=1; on 40+ GiB GPUs use 4.
+    pc_batch_size = 1 if total_n > 340 else 4
     try:
         import torch as _torch
         if _torch.cuda.is_available():
@@ -3247,7 +3166,7 @@ def run_proteina_complexa(target_path, chain_id, site_resnums, length_min, lengt
             if _vram_gib < 23.0:
                 pc_batch_size = 1
     except Exception:
-        pass
+        pc_batch_size = 1
 
     complexa_bin = f"{PROTEINA_COMPLEXA_VENV}/bin/complexa"
 
@@ -3447,7 +3366,8 @@ def run_proteina_complexa(target_path, chain_id, site_resnums, length_min, lengt
                                 if val:
                                     entry[pc_key] = _safe_float(val)
                             if entry:
-                                eval_metrics[sample_id] = entry
+                                if entry:
+                                    eval_metrics.setdefault(sample_id, {}).update(entry)
                 except Exception as e:
                     log(f"  Warning: could not parse rewards CSV {rew_csv}: {e}")
 
@@ -3478,7 +3398,8 @@ def run_proteina_complexa(target_path, chain_id, site_resnums, length_min, lengt
                                     val = row.get(csv_col, "")
                                     if val:
                                         entry[pc_key] = _safe_float(val)
-                                eval_metrics[sample_id] = entry
+                                if entry:
+                                    eval_metrics.setdefault(sample_id, {}).update(entry)
                     except Exception as e:
                         log(f"  Warning: could not parse eval CSV {eval_csv}: {e}")
 
@@ -4925,53 +4846,65 @@ def validate_boltz(designs, target_chain_seq, val_dir,
                 log(f"  Warning: could not parse confidence JSON for {design_id}: {e}")
             break  # take first file
 
-        # ── per-token pLDDT — extract binder mean ──────────────────────────
+        # ── per-token pLDDT — extract binder mean (excluding terminal tags) ──
         boltz_binder_plddt = float("nan")
+        plddt_arr = None
+        _n_tag_len = len(n_tag)
+        _c_tag_len = len(c_tag)
+        _core_blen = len(d.get("binder_sequence", ""))
+        _blen_total = _n_tag_len + _core_blen + _c_tag_len
+        _b_start = tlen + _n_tag_len
+        _b_end = _b_start + _core_blen if _core_blen > 0 else tlen + _blen_total
         plddt_files = sorted(pred_dir.glob("plddt_*.npz"))
         if plddt_files:
             try:
                 plddt_arr = np.load(plddt_files[0])["plddt"] * 100.0
-                # Cap at the BINDER end, exactly as the interface-PAE block does.
-                # An open-ended [tlen:] slice averages in every holo-ligand token
-                # (GDP/ALF/MG follow the binder in the YAML), so boltz_binder_plddt
-                # — which carries w_plddt in the score — was diluted by ligand
-                # confidence in every --holo_ligands run.
-                _blen_p = len(n_tag) + len(d.get("binder_sequence", "")) + len(c_tag)
-                _bend_p = tlen + _blen_p
-                if len(plddt_arr) > tlen:
-                    _seg = plddt_arr[tlen:_bend_p] if _bend_p <= len(plddt_arr) else plddt_arr[tlen:]
+                if len(plddt_arr) > _b_start:
+                    _seg = plddt_arr[_b_start:_b_end] if _b_end <= len(plddt_arr) else plddt_arr[_b_start:]
                     boltz_binder_plddt = float(_seg.mean()) if len(_seg) else float("nan")
+                elif len(plddt_arr) > tlen:
+                    boltz_binder_plddt = float(plddt_arr[tlen:].mean())
                 else:
                     boltz_binder_plddt = float(plddt_arr.mean())
             except Exception as e:
                 log(f"  Warning: could not parse plddt npz for {design_id}: {e}")
 
-        # ── PAE matrix — interface block ────────────────────────────────────
+        # ── PAE matrix — interface block + free SOTA ipSAE / LIS / actifpTM ──
         boltz_min_interface_pae  = float("nan")
         boltz_mean_interface_pae = float("nan")
         boltz_site_min_pae       = float("nan")
         boltz_site_mean_pae      = float("nan")
+        pae_sota = {
+            "boltz_ipsae_min": float("nan"), "boltz_ipsae_max": float("nan"),
+            "boltz_ipsae_t2b": float("nan"), "boltz_ipsae_b2t": float("nan"),
+            "boltz_lis": float("nan"), "boltz_actifptm": float("nan"),
+        }
         pae_files = sorted(pred_dir.glob("pae_*.npz"))
         if pae_files:
             try:
                 pae_mat = np.load(pae_files[0])["pae"]  # shape (N_tokens, N_tokens), float32
-                # Off-diagonal block: rows=target (0:tlen), cols=binder (tlen:bend).
-                # bend caps the binder columns BEFORE any holo ligand tokens (GDP/AF3/MG come after
-                # the binder in the YAML), so the interface PAE stays binder<->target, not target<->ligand.
-                blen = len(n_tag) + len(d.get("binder_sequence", "")) + len(c_tag)
-                bend = tlen + blen
-                if pae_mat.shape[0] > tlen and pae_mat.shape[1] > tlen:
-                    interface_block = pae_mat[:tlen, tlen:bend]
-                    boltz_min_interface_pae  = float(interface_block.min())
-                    boltz_mean_interface_pae = float(interface_block.mean())
+                if pae_mat.shape[0] > _b_start and pae_mat.shape[1] > _b_start:
+                    interface_block = pae_mat[:tlen, _b_start:_b_end]
+                    if interface_block.size:
+                        boltz_min_interface_pae  = float(interface_block.min())
+                        boltz_mean_interface_pae = float(interface_block.mean())
 
                     # Site-specific PAE: only rows corresponding to binding site residues
                     if site_row_indices:
                         valid_rows = [r for r in site_row_indices if r < tlen]
                         if valid_rows:
-                            site_block = pae_mat[valid_rows][:, tlen:bend]
-                            boltz_site_min_pae  = float(site_block.min())
-                            boltz_site_mean_pae = float(site_block.mean())
+                            site_block = pae_mat[valid_rows][:, _b_start:_b_end]
+                            if site_block.size:
+                                boltz_site_min_pae  = float(site_block.min())
+                                boltz_site_mean_pae = float(site_block.mean())
+
+                    # Free SOTA interface confidence metrics (Overath 2025 / Kim 2024 / Zhu 2023)
+                    pae_sota = _compute_pae_sota(
+                        pae_mat, plddt_arr, tlen, _blen_total,
+                        mean_interface_pae=boltz_mean_interface_pae,
+                        interface_plddt=boltz_iplddt,
+                        n_tag=_n_tag_len, c_tag=_c_tag_len,
+                    )
             except Exception as e:
                 log(f"  Warning: could not parse PAE npz for {design_id}: {e}")
 
@@ -4983,11 +4916,11 @@ def validate_boltz(designs, target_chain_seq, val_dir,
             try:
                 pde_data = np.load(pde_files[0])
                 pde_mat  = pde_data[list(pde_data.keys())[0]]  # shape (N, N)
-                if pde_mat.shape[0] > tlen and pde_mat.shape[1] > tlen:
-                    _blen = len(n_tag) + len(d.get("binder_sequence", "")) + len(c_tag)
-                    pde_block = pde_mat[:tlen, tlen:tlen + _blen]
-                    boltz_min_interface_pde  = float(pde_block.min())
-                    boltz_mean_interface_pde = float(pde_block.mean())
+                if pde_mat.shape[0] > _b_start and pde_mat.shape[1] > _b_start:
+                    pde_block = pde_mat[:tlen, _b_start:_b_end]
+                    if pde_block.size:
+                        boltz_min_interface_pde  = float(pde_block.min())
+                        boltz_mean_interface_pde = float(pde_block.mean())
             except Exception as e:
                 log(f"  Warning: could not parse PDE npz for {design_id}: {e}")
 
@@ -5006,6 +4939,14 @@ def validate_boltz(designs, target_chain_seq, val_dir,
         d["boltz_site_mean_pae"]     = boltz_site_mean_pae
         d["boltz_min_interface_pde"]  = boltz_min_interface_pde
         d["boltz_mean_interface_pde"] = boltz_mean_interface_pde
+        d["boltz_ipsae_min"]          = pae_sota.get("boltz_ipsae_min", float("nan"))
+        d["boltz_ipsae_max"]          = pae_sota.get("boltz_ipsae_max", float("nan"))
+        d["boltz_ipsae_t2b"]          = pae_sota.get("boltz_ipsae_t2b", float("nan"))
+        d["boltz_ipsae_b2t"]          = pae_sota.get("boltz_ipsae_b2t", float("nan"))
+        d["boltz_lis"]                = pae_sota.get("boltz_lis", float("nan"))
+        d["boltz_actifptm"]           = pae_sota.get("boltz_actifptm", float("nan"))
+        if "pDockQ" in pae_sota:
+            d["pDockQ"] = pae_sota["pDockQ"]
 
         # Save complex CIF path (may already be set for BoltzGen designs)
         cifs = sorted(pred_dir.glob("*.cif"))
@@ -5019,7 +4960,9 @@ def validate_boltz(designs, target_chain_seq, val_dir,
                 "boltz_complex_pde", "boltz_complex_ipde",
                 "boltz_min_interface_pae", "boltz_mean_interface_pae",
                 "boltz_site_min_pae", "boltz_site_mean_pae",
-                "boltz_min_interface_pde", "boltz_mean_interface_pde")
+                "boltz_min_interface_pde", "boltz_mean_interface_pde",
+                "boltz_ipsae_min", "boltz_ipsae_max", "boltz_ipsae_t2b", "boltz_ipsae_b2t",
+                "boltz_lis", "boltz_actifptm")
     for d in designs:
         if d["design_id"] not in validated_ids:
             for k in nan_keys:
@@ -5316,7 +5259,9 @@ def _compute_site_metrics(args):
 
     binder_at_site = 0
     binder_at_target = 0
-    for b_resnum, b_coords_list in binder_res_atoms.items():
+    iface_binder_coords = []
+    # Single pass computes SIF AND collects binder interface coordinates (eliminates duplicate O(N^2) loop)
+    for _b_resnum, b_coords_list in binder_res_atoms.items():
         b_arr = np.array(b_coords_list)
         contacts_any_target = False
         contacts_site = False
@@ -5330,22 +5275,11 @@ def _compute_site_metrics(args):
                     contacts_site = True
         if contacts_any_target:
             binder_at_target += 1
+            iface_binder_coords.extend(b_coords_list)
         if contacts_site:
             binder_at_site += 1
 
     site_iface_frac = binder_at_site / binder_at_target if binder_at_target > 0 else 0.0
-
-    # Centroid distance: center of binder INTERFACE residues vs center of site
-    # Using only interface residues avoids bias from binder core atoms pulling centroid away
-    iface_binder_coords = []
-    for b_resnum, b_coords_list in binder_res_atoms.items():
-        b_arr = np.array(b_coords_list)
-        for t_resnum, t_coords_list in target_all_atoms.items():
-            t_arr = np.array(t_coords_list)
-            diffs = b_arr[:, None, :] - t_arr[None, :, :]
-            if float(np.sqrt((diffs ** 2).sum(axis=2)).min()) <= interface_dist:
-                iface_binder_coords.extend(b_coords_list)
-                break
     # Compute both centroid variants:
     # 1) Heavy-atom centroid: all heavy atoms of site residues (already collected)
     site_heavy_coords = []
@@ -5717,9 +5651,9 @@ def compute_refolding_rmsd(designs, dry_run=False, n_tag="", c_tag=""):
         c1 -= c1.mean(axis=0)
         c2 -= c2.mean(axis=0)
         H = c1.T @ c2
-        U, S, Vt = np.linalg.svd(H)
-        d = np.linalg.det(Vt.T @ U.T)
-        sign_matrix = np.diag([1, 1, d])
+        U, _S, Vt = np.linalg.svd(H)
+        d = 1.0 if np.linalg.det(Vt.T @ U.T) >= 0.0 else -1.0
+        sign_matrix = np.diag([1.0, 1.0, d])
         R = Vt.T @ sign_matrix @ U.T
         c1_rot = c1 @ R.T
         return float(np.sqrt(np.mean(np.sum((c1_rot - c2) ** 2, axis=1))))
@@ -5949,8 +5883,11 @@ def rosetta_score_interfaces(designs, val_dir, dry_run=False):
     rosetta_dir = Path(val_dir) / "rosetta"
     rosetta_dir.mkdir(parents=True, exist_ok=True)
 
-    # Build list of (design_id, struct_path) pairs — prefer complex_cif, fall back to binder_pdb
-    jobs = [(d["design_id"], d.get("complex_cif") or d.get("binder_pdb")) for d in to_score]
+    # Build list of (design_id, struct_path, binder_seq) tuples — prefer complex_cif, fall back to binder_pdb
+    jobs = [
+        (d["design_id"], d.get("complex_cif") or d.get("binder_pdb"), (d.get("binder_sequence") or "").strip().upper())
+        for d in to_score
+    ]
     jobs_json = json.dumps(jobs)
     dalpha_path = str(Path(BINDCRAFT_DIR) / "functions" / "DAlphaBall.gcc")
     scores_out = str(rosetta_dir / "scores.json")
@@ -5974,6 +5911,7 @@ def rosetta_score_interfaces(designs, val_dir, dry_run=False):
         "design_id = sys.argv[1]\n"
         "struct_path = sys.argv[2]\n"
         "out_path = sys.argv[3]\n"
+        "expected_bseq = sys.argv[4].strip().upper() if len(sys.argv) > 4 else ''\n"
         "\n"
         "# Sanitize non-standard chain IDs (e.g., PXDesign's A0/B0 -> A/B)\n"
         "# PyRosetta segfaults on multi-character chain IDs in CIF files.\n"
@@ -6031,12 +5969,26 @@ def rosetta_score_interfaces(designs, val_dir, dry_run=False):
         "    'scorefxn=\"scorefxn\" ignore_surface_res=\"false\" '\n"
         "    'use_ddG_style=\"true\" dalphaball_sasa=\"1\" probe_radius=\"1.1\" '\n"
         "    'burial_cutoff_apo=\"0.2\" confidence=\"0\" />')\n"
-        "# SAP score (Surface Aggregation Propensity)\n"
+        "# SAP score (Binder-only Surface Aggregation Propensity — previously\n"
+        "# TrueResidueSelector scored the ENTIRE target+binder complex, swamping\n"
+        "# binder aggregation risk with target surface hydrophobicity).\n"
         "try:\n"
         "    from pyrosetta.rosetta.core.pack.guidance_scoreterms.sap import calculate_sap\n"
-        "    from pyrosetta.rosetta.core.select.residue_selector import TrueResidueSelector\n"
-        "    all_res = TrueResidueSelector()\n"
-        "    sap_total = calculate_sap(pose, all_res, all_res, all_res)\n"
+        "    from pyrosetta.rosetta.core.select.residue_selector import ChainSelector\n"
+        "    binder_ch = chains[1] if len(chains) >= 2 else chains[0]\n"
+        "    if expected_bseq and len(chains) >= 2:\n"
+        "        _ch_seqs = {c: [] for c in chains}\n"
+        "        for _ri in range(1, pose.total_residue() + 1):\n"
+        "            _c = pose.pdb_info().chain(_ri)\n"
+        "            if _c in _ch_seqs and pose.residue(_ri).is_protein():\n"
+        "                _ch_seqs[_c].append(pose.residue(_ri).name1())\n"
+        "        for _c, _aa in _ch_seqs.items():\n"
+        "            _cs = ''.join(_aa)\n"
+        "            if _cs == expected_bseq or (len(expected_bseq) >= 15 and (expected_bseq in _cs or _cs in expected_bseq)):\n"
+        "                binder_ch = _c\n"
+        "                break\n"
+        "    binder_sel = ChainSelector(binder_ch)\n"
+        "    sap_total = calculate_sap(pose, binder_sel, binder_sel, binder_sel)\n"
         "except Exception:\n"
         "    sap_total = float('nan')\n"
         "\n"
@@ -6103,7 +6055,7 @@ def rosetta_score_interfaces(designs, val_dir, dry_run=False):
         "        return os.path.getmtime(sp) > _sj_mtime + 60",
         "    except OSError:",
         "        return False",
-        "pending = [(did, sp) for did, sp in jobs",
+        "pending = [(did, sp, bseq) for did, sp, bseq in jobs",
         "           if did not in results or results[did] is None or _stale(sp)]",
         "cached = len(jobs) - len(pending)",
         "if cached:",
@@ -6112,11 +6064,11 @@ def rosetta_score_interfaces(designs, val_dir, dry_run=False):
         "    print(f'Rosetta: scoring {len(pending)} designs with {n_workers} parallel workers', flush=True)",
         "",
         "def score_one(args):",
-        "    design_id, struct_path = args",
+        "    design_id, struct_path, bseq = args",
         "    result_path = os.path.join(os.path.dirname(scores_out), f'{design_id}.json')",
         "    try:",
         "        proc = subprocess.run(",
-        "            ['python', single_script, design_id, struct_path, result_path],",
+        "            ['python', single_script, design_id, struct_path, result_path, bseq],",
         "            capture_output=True, text=True, timeout=600)",
         "        if proc.returncode == 0 and os.path.exists(result_path):",
         "            with open(result_path) as f:",
@@ -6339,21 +6291,20 @@ def compute_combined_score(d, w_plddt=0.4, w_iptm=0.5, w_dg=0.1, reprediction=Tr
     if w_dg > 0 and dG == dG:  # dG available and weight > 0
         # Clamp to [-40, 0] and normalize: more negative = better = higher score
         dG_clamped = max(-40.0, min(0.0, dG))
-        dG_norm = -dG_clamped / 40.0  # maps -40\u21921.0, 0\u21920.0
+        dG_norm = -dG_clamped / 40.0  # maps -40 -> 1.0, 0 -> 0.0
         score += w_dg * dG_norm
         d["_score_renormalized"] = False
     elif w_dg > 0:
-        # Renormalize, as the docstring has always promised. Without this a design
-        # whose Rosetta scoring failed is capped at (w_plddt + w_iptm) while its
-        # peers reach 1.0 \u2014 with the recommended 0.3,0.6,0.1 that is a flat 0.1
-        # handicap. Rosetta failures are common and only logged (see
-        # validation/rosetta/errors.log, and the `import gemmi` failure mode that
-        # zeroes ALL Rosetta scores), so this silently down-ranked exactly the
-        # subset that failed, invisibly.
-        _kept = w_plddt + w_iptm
-        if _kept > 0:
-            score *= (w_plddt + w_iptm + w_dg) / _kept
-        d["_score_renormalized"] = True
+        # Only renormalize upward when Rosetta did not run for the batch at all
+        # (d["_batch_has_rosetta"] is False). If Rosetta ran on peers and crashed
+        # on THIS design, do NOT reward the crash with an effective dG ≈ -34 REU!
+        if not d.get("_batch_has_rosetta", False):
+            _kept = w_plddt + w_iptm
+            if _kept > 0:
+                score *= (w_plddt + w_iptm + w_dg) / _kept
+            d["_score_renormalized"] = True
+        else:
+            d["_score_renormalized"] = False
 
     # Site-specificity penalty — tighter threshold to penalize off-site binding
     # Penalty starts at sitePAE > 4.0 (was 10.0), scales at 0.02/unit (was 0.005),
@@ -6415,7 +6366,23 @@ def rank_designs(all_designs, score_weights=(0.4, 0.5, 0.1),
         filters for native-iPTM tools (they lack Boltz PAE matrices).
     """
     w_plddt, w_iptm, w_dg = score_weights
+    _batch_has_rosetta = any(
+        isinstance(d.get("rosetta_dG"), (int, float)) and d["rosetta_dG"] == d["rosetta_dG"]
+        for d in all_designs
+    )
     for d in all_designs:
+        d["_batch_has_rosetta"] = _batch_has_rosetta
+        # Populate free Overath combined metric + sequence liabilities
+        _ipsae = d.get("boltz_ipsae_min")
+        _dgd = d.get("rosetta_dg_dsasa")
+        if (
+            isinstance(_ipsae, (int, float)) and _ipsae == _ipsae
+            and isinstance(_dgd, (int, float)) and _dgd == _dgd
+        ):
+            d["ipsae_x_dg_dsasa"] = round(float(_ipsae) * float(_dgd), 4)
+        _seq = d.get("binder_sequence") or ""
+        if _seq and "liability_score" not in d:
+            d.update(_scan_liabilities(_seq))
         d["combined_score"] = compute_combined_score(
             d, w_plddt=w_plddt, w_iptm=w_iptm, w_dg=w_dg, reprediction=reprediction,
             ss_bias=ss_bias)
@@ -6483,7 +6450,6 @@ def rank_designs(all_designs, score_weights=(0.4, 0.5, 0.1),
     if ss_bias != "balanced":
         before = len(validated)
         passed_ss = []
-        params = SS_BIAS_PARAMS[ss_bias]
         for d in validated:
             helix = d.get("binder_helix_frac", float("nan"))
             sheet = d.get("binder_sheet_frac", float("nan"))
@@ -6606,6 +6572,19 @@ def write_rankings_csv(designs, out_path):
         "boltz_confidence", "boltz_protein_iptm",
         "boltz_complex_pde", "boltz_complex_ipde",
         "boltz_min_interface_pde", "boltz_mean_interface_pde",
+        # Multi-axis judgement & free SOTA PAE / liability / PLIP columns
+        "judgement_score", "judgement_verdict", "pareto_front",
+        "evidence_completeness", "failed_gates",
+        "boltz_ipsae_min", "boltz_ipsae_max", "boltz_ipsae_t2b", "boltz_ipsae_b2t",
+        "boltz_lis", "boltz_actifptm", "pDockQ", "ipsae_x_dg_dsasa",
+        "cys_count", "liability_count", "liability_score", "liability_flags",
+        "gravy", "net_charge_ph74", "estimated_pi",
+        "plip_hbonds", "plip_saltbridges", "plip_hydrophobic", "plip_pistack",
+        "plip_site_hbonds", "plip_hbond_density",
+        "axis_interface_confidence", "axis_epitope_precision", "axis_fold_stability",
+        "axis_interface_physics", "axis_developability", "axis_biological_context",
+        "status_interface_confidence", "status_epitope_precision", "status_fold_stability",
+        "status_interface_physics", "status_developability", "status_biological_context",
     ]
 
     # RFdiffusion-specific
@@ -6692,11 +6671,9 @@ def write_rankings_csv(designs, out_path):
 
     all_fields = core_fields + rfd_fields + bg_fields + bc_fields + bc2_fields + px_fields + pc_fields + rosetta_fields + ss_fields + composition_fields
 
-    # "tool" is in core_fields but was never assigned anywhere in either script,
-    # so the column was blank in every rankings.csv ever written (verified 0/196,
-    # 0/116, 0/90 non-null on real runs). binder_browser guards on the column
-    # being PRESENT rather than populated, so its tool-derivation branch never
-    # fired and the run selector always showed "tools: ?".
+    # "tool" is in core_fields and must be populated rather than left blank,
+    # so downstream CSV loaders (proteaflow.judgement.loader / Web UI) never
+    # display empty tool columns.
     for _d in designs:
         if not _d.get("tool"):
             _d["tool"] = _get_tool_from_design_id(_d.get("design_id", ""))
@@ -6706,10 +6683,16 @@ def write_rankings_csv(designs, out_path):
             if _seq:
                 _d["binder_length"] = len(_seq)
 
-    float_fields = set(all_fields) - {"rank", "design_id", "binder_sequence",
-                                       "native_score_name", "bg_liability_violations_summary",
-                                       "px_cluster_id", "px_filter_level", "iptm_source",
-                                       "site_geometric_pass", "site_geometry_status", "bc2_plddt_source"}
+    float_fields = set(all_fields) - {
+        "rank", "design_id", "binder_sequence", "tool", "binder_length",
+        "native_score_name", "bg_liability_violations_summary",
+        "px_cluster_id", "px_filter_level", "iptm_source",
+        "site_geometric_pass", "site_geometry_status", "bc2_plddt_source",
+        "judgement_verdict", "pareto_front", "failed_gates",
+        "cys_count", "liability_count", "liability_flags",
+        "status_interface_confidence", "status_epitope_precision", "status_fold_stability",
+        "status_interface_physics", "status_developability", "status_biological_context",
+    }
 
     with open(out_path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=all_fields, extrasaction="ignore")
@@ -6842,9 +6825,9 @@ def _merge_binder_with_target(binder_cif, target_pdb, out_pdb):
     P_c = P - P_mean
     Q_c = Q - Q_mean
     H = P_c.T @ Q_c
-    U, S, Vt = np.linalg.svd(H)
-    d = np.linalg.det(Vt.T @ U.T)
-    sign_mat = np.diag([1, 1, d])
+    U, _S, Vt = np.linalg.svd(H)
+    d = 1.0 if np.linalg.det(Vt.T @ U.T) >= 0.0 else -1.0
+    sign_mat = np.diag([1.0, 1.0, d])
     R = Vt.T @ sign_mat @ U.T
     t = Q_mean - R @ P_mean
 
@@ -8093,9 +8076,12 @@ def apply_post_rank_filter(all_ranked, key, threshold, higher_is_better, label,
             d["rank"] = None
 
     ranked = [d for d in all_ranked if d.get("rank") is not None]
+    unranked = [d for d in all_ranked if d.get("rank") is None]
     ranked.sort(key=lambda x: x["combined_score"], reverse=True)
     for i, d in enumerate(ranked):
         d["rank"] = i + 1
+    # Keep ranked rows first and unranked rows at the bottom of all_ranked in-place
+    all_ranked[:] = ranked + unranked
 
     n_removed = before - len(ranked)
     op = "<" if higher_is_better else ">"
@@ -8335,7 +8321,7 @@ def _write_pml_by_chain(top_dir, copied_files, target_name, site_resnums=None,
                         cos_angle=None):
     """PyMOL script: load all structures, align to target, color by chain."""
     lines = [
-        "# Auto-generated by generate_binders3.py",
+        "# Auto-generated by generate_binders.py (ProteaFlow)",
         "# Color by chain: target=grey, binder=tool color",
         "bg_color white",
         "set ray_shadow, 0",
@@ -8413,10 +8399,12 @@ def _write_pml_by_chain(top_dir, copied_files, target_name, site_resnums=None,
             "site_coords = np.array([[a.coord[0], a.coord[1], a.coord[2]] for a in site_model.atom])",
             "site_center = site_coords.mean(axis=0)",
             "",
-            f"# Get target centroid (all CAs)",
+            f"# Get local target centroid (CAs within 12 A of site, matching _compute_site_metrics)",
             f"target_model = cmd.get_model('{obj} and chain A and name CA')",
             "target_coords = np.array([[a.coord[0], a.coord[1], a.coord[2]] for a in target_model.atom])",
-            "target_center = target_coords.mean(axis=0)",
+            "_dists = np.linalg.norm(target_coords - site_center, axis=1)",
+            "_local = target_coords[_dists <= 12.0]",
+            "target_center = _local.mean(axis=0) if len(_local) >= 3 else target_coords.mean(axis=0)",
             "",
             "# Outward normal",
             "normal = site_center - target_center",
@@ -8491,7 +8479,7 @@ def _write_pml_by_chain(top_dir, copied_files, target_name, site_resnums=None,
 def _write_pml_by_iptm(top_dir, copied_files, target_name, site_resnums=None):
     """PyMOL script: load all structures, align to target, color binders by iPTM."""
     lines = [
-        "# Auto-generated by generate_binders3.py",
+        "# Auto-generated by generate_binders.py (ProteaFlow)",
         "# Color binders by Boltz iPTM: red (low) → yellow → green (high)",
         "bg_color white",
         "set ray_shadow, 0",
@@ -8730,7 +8718,7 @@ def _write_per_tool_folders(designs, top_dir, target_pdb, target_name,
 # ── PLIP interaction analysis ──────────────────────────────────────────────────
 
 def run_plip_analysis(designs, out_dir, target_path, target_residues=None,
-                      plip_top=10, dry_run=False):
+                      plip_top=10, dry_run=False, site_resnums=None):
     """
     Run PLIP protein-protein interaction analysis on top-ranked designs.
 
@@ -8810,26 +8798,41 @@ def run_plip_analysis(designs, out_dir, target_path, target_residues=None,
         design_plip_dir = plip_dir / rank_label
         design_plip_dir.mkdir(exist_ok=True)
 
-        # Convert CIF→PDB with original target numbering
+        # Convert CIF→PDB with original target numbering and dynamic binder chain detection
         pdb_path = plip_dir / f"{rank_label}.pdb"
+        binder_chain_for_plip = "B"
         try:
             st = gemmi.read_structure(str(struct_path))
-
-            # Renumber chain A to original PDB numbering
-            chain_a = None
-            for chain in st[0]:
-                if chain.name in ("A", "A0"):
-                    chain_a = chain
-                    break
-            if chain_a and orig_resnums:
-                for i, res in enumerate(chain_a):
-                    if i < len(orig_resnums):
-                        res.seqid = gemmi.SeqId(str(orig_resnums[i]))
-
-            # Sanitize chain names (multi-char → single-char)
+            bseq_expected = (d.get("binder_sequence") or "").strip().upper()
+            # Sanitize multi-char chain names first so A0/B0 become A/B
             for chain in st[0]:
                 if len(chain.name) > 1:
                     chain.name = chain.name[0]
+            # Identify binder vs target chain by sequence match (fixes BoltzGen A=binder, B=target)
+            target_ch_obj = None
+            chain_list = list(st[0])
+            if bseq_expected and len(chain_list) >= 2:
+                for ch in chain_list:
+                    ch_seq = "".join(
+                        gemmi.find_tabulated_residue(r.name).one_letter_code
+                        for r in ch if r.entity_type == gemmi.EntityType.Polymer or r.name in AA3
+                    ).upper()
+                    if ch_seq == bseq_expected or (len(bseq_expected) >= 15 and bseq_expected in ch_seq):
+                        binder_chain_for_plip = ch.name
+                        break
+                for ch in chain_list:
+                    if ch.name != binder_chain_for_plip:
+                        target_ch_obj = ch
+                        break
+            if target_ch_obj is None:
+                for ch in chain_list:
+                    if ch.name == "A":
+                        target_ch_obj = ch
+                        break
+            if target_ch_obj and orig_resnums:
+                for i, res in enumerate(target_ch_obj):
+                    if i < len(orig_resnums):
+                        res.seqid = gemmi.SeqId(str(orig_resnums[i]))
 
             st.write_pdb(str(pdb_path))
         except Exception as e:
@@ -8873,7 +8876,7 @@ def run_plip_analysis(designs, out_dir, target_path, target_residues=None,
                 raise FileNotFoundError("plip")
             result = subprocess.run(
                 [plip_bin, "-f", str(pdb_path), "-o", str(design_plip_dir),
-                 "--peptides", "B", "-txy"],
+                 "--peptides", binder_chain_for_plip, "-txy"],
                 capture_output=True, text=True, timeout=120)
             if result.returncode != 0:
                 log(f"  {rank_label}: PLIP failed: {result.stderr[-200:]}")
@@ -8885,9 +8888,16 @@ def run_plip_analysis(designs, out_dir, target_path, target_residues=None,
             log(f"  {rank_label}: PLIP timeout")
             continue
 
-        # Verify output
+        # Verify output and promote structured PLIP XML features into design dict
         pse_files = list(design_plip_dir.glob("*.pse"))
         report_files = list(design_plip_dir.glob("*_report.txt"))
+        xml_files = sorted(design_plip_dir.glob("*.xml"))
+        if xml_files:
+            d.update(_parse_plip_xml(
+                xml_files[0],
+                site_resnums=site_resnums,
+                rosetta_dsasa=d.get("rosetta_dsasa"),
+            ))
         if pse_files or report_files:
             n_success += 1
 
@@ -9733,7 +9743,9 @@ def main():
                 designs = _collect_partial_output(tool, out_dir / tool, chain_id,
                                               target_seq=(tchain or {}).get("sequence"))
                 all_designs.extend(designs)
-                tool_results[tool] = f"SKIPPED ({len(designs)} designs)"
+                tools_skipped.append(tool)
+                tool_failures.pop(tool, None)
+                tool_results[tool] = f"OK (skipped by user on retry, {len(designs)} partial designs)"
             except Exception as e2:
                 # Report e2 (the retry's error), not e — the first exception was
                 # being recorded here, discarding the more informative one.
@@ -9967,21 +9979,20 @@ def main():
                 d["combined_score"] = float("nan")
                 d["rank"] = None
         _ranked = [d for d in all_ranked if d.get("rank") is not None]
+        _unranked = [d for d in all_ranked if d.get("rank") is None]
         _ranked.sort(key=lambda x: x["combined_score"], reverse=True)
         for i, d in enumerate(_ranked):
             d["rank"] = i + 1
+        all_ranked[:] = _ranked + _unranked
         if before - len(_ranked):
             log(f"  Site geometry requirement: removed {before - len(_ranked)}/{before} "
                 f"designs whose site geometry was never measured")
 
-    write_rankings_csv(all_ranked, out_dir / "rankings.csv")
+    # Multi-axis judgement evaluation (CPU, milliseconds)
+    _j_profile = "beta_sheet_binder" if args.ss_bias == "beta" else "minibinder_default"
+    _evaluate_campaign(all_ranked, profile=_j_profile)
 
-    # Restore nullified structure paths so top designs can be copied
-    for d in all_ranked:
-        if d.get("_orig_complex_cif"):
-            d["complex_cif"] = d.pop("_orig_complex_cif")
-        if d.get("_orig_binder_pdb"):
-            d["binder_pdb"] = d.pop("_orig_binder_pdb")
+    write_rankings_csv(all_ranked, out_dir / "rankings.csv")
 
     copy_top_designs(all_ranked, out_dir / "top_designs",
                      target_pdb=target_path, n=args.top_n,
@@ -10004,7 +10015,12 @@ def main():
             all_ranked, out_dir, target_path,
             target_residues=tchain.get("residues"),
             plip_top=args.plip_top,
-            dry_run=args.dry_run)
+            dry_run=args.dry_run,
+            site_resnums=site_resnums)
+        # Re-evaluate judgement and persist populated plip_* columns into rankings.csv
+        if not args.dry_run:
+            _evaluate_campaign(all_ranked, profile=_j_profile)
+            write_rankings_csv(all_ranked, out_dir / "rankings.csv")
 
     # ── Summary ───────────────────────────────────────────────────────────
     log(f"\n{'=' * 62}")

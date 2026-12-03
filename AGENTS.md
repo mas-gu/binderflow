@@ -30,7 +30,8 @@ broken — `--self_test` is what tells you.
 ## First run on a new machine
 
 1. `cp config.example.yaml config.yaml`, then set `software_dir` and `weights_dir` — every tool
-   path resolves through these (env vars `BINDER_SOFTWARE_DIR` / `BINDER_WEIGHTS_DIR` override).
+   path resolves through these (env vars `PROTEAFLOW_SOFTWARE_DIR` / `PROTEAFLOW_WEIGHTS_DIR`,
+   or legacy `BINDER_SOFTWARE_DIR` / `BINDER_WEIGHTS_DIR`, override).
 2. Install tools: `agent/01_INSTALL.md`. The `boltz` host env first, then the `bindcraft` v1 env
    (it carries the PyRosetta stack used by **every** tool's scoring), then the rest.
 3. `python generate_binders.py --self_test` until it exits 0.
@@ -54,6 +55,7 @@ broken — `--self_test` is what tells you.
 |---|---|
 | `generate_binders.py` | design campaign |
 | `rerank_binders.py` | re-score an existing run; `--rank_only` needs no GPU |
+| `judge_binders.py` | multi-axis CPU judgement scorecard, Pareto fronts & QD plate selection |
 | `generate_molecules.py` / `rerank_molecules.py` | small-molecule SBDD |
 
 Full detail in `agent/`.

@@ -126,6 +126,7 @@ def compute_lipinski(mol):
     # Rule pass/fail
     lipinski_pass = violations == 0
     veber_pass = num_rotatable_bonds <= 10 and tpsa <= 140
+    alerts = compute_medchem_alerts(mol)
 
     return {
         "mw": mw, "logp": logp,
@@ -139,6 +140,7 @@ def compute_lipinski(mol):
         "fsp3": fsp3,
         "lipinski_pass": lipinski_pass,
         "veber_pass": veber_pass,
+        **alerts,
     }
 
 
@@ -294,73 +296,35 @@ def compute_diversity(mols):
     return total_dist / count if count > 0 else 0.0
 
 
-# ── Batch scoring ─────────────────────────────────────────────────────────────
+_PAINS_CATALOG = None
+_BRENK_CATALOG = None
 
-def parse_sdf(sdf_path):
-    """
-    Parse an SDF file and return list of (mol, smiles) tuples.
-    Skips invalid molecules. Returns empty list for missing/empty files.
-    """
-    sdf_path = str(sdf_path)
-    if not os.path.exists(sdf_path) or os.path.getsize(sdf_path) == 0:
-        return []
+
+def compute_medchem_alerts(mol):
+    """Run cached RDKit PAINS + Brenk medicinal-chemistry structural alert catalogs."""
+    global _PAINS_CATALOG, _BRENK_CATALOG
+    if mol is None:
+        return {"pains_alert": False, "brenk_alert": False, "medchem_alerts_count": 0}
     try:
-        suppl = Chem.SDMolSupplier(sdf_path, removeHs=False)
-    except OSError:
-        return []
-    results = []
-    for mol in suppl:
-        if mol is None:
-            continue
-        try:
-            smi = Chem.MolToSmiles(Chem.RemoveHs(mol))
-            results.append((mol, smi))
-        except Exception:
-            continue
-    return results
+        from rdkit.Chem import FilterCatalog
+        if _PAINS_CATALOG is None:
+            params_pains = FilterCatalog.FilterCatalogParams()
+            params_pains.AddCatalog(FilterCatalog.FilterCatalogParams.FilterCatalogs.PAINS)
+            _PAINS_CATALOG = FilterCatalog.FilterCatalog(params_pains)
+        if _BRENK_CATALOG is None:
+            params_brenk = FilterCatalog.FilterCatalogParams()
+            params_brenk.AddCatalog(FilterCatalog.FilterCatalogParams.FilterCatalogs.BRENK)
+            _BRENK_CATALOG = FilterCatalog.FilterCatalog(params_brenk)
 
-
-def score_molecules(sdf_path, protein_pdb=None, center=None, box_size=25.0,
-                    use_vina=True):
-    """
-    Score all molecules in an SDF file.
-
-    Returns list of dicts with: smiles, qed, sa_score, lipinski props,
-    and optionally vina_score.
-    """
-    mols_smiles = parse_sdf(sdf_path)
-    if not mols_smiles:
-        return []
-
-    results = []
-    seen_smiles = set()
-
-    for mol, smi in mols_smiles:
-        # Dedup by canonical SMILES
-        if smi in seen_smiles:
-            continue
-        seen_smiles.add(smi)
-
-        entry = {"smiles": smi}
-        entry["qed"] = compute_qed(mol)
-        entry["sa_score"] = compute_sa_score(mol)
-        entry.update(compute_lipinski(mol))
-
-        # Vina scoring (expensive — write single-mol SDF to temp)
-        if use_vina and protein_pdb and center:
-            with tempfile.NamedTemporaryFile(suffix=".sdf", delete=False) as f:
-                w = Chem.SDWriter(f.name)
-                w.write(mol)
-                w.close()
-                entry["vina_score"] = compute_vina_score(
-                    protein_pdb, f.name, center, box_size)
-                os.unlink(f.name)
-        else:
-            entry["vina_score"] = float("nan")
-
-        results.append(entry)
-
-    return results
+        pains_hit = _PAINS_CATALOG.HasMatch(mol)
+        brenk_hit = _BRENK_CATALOG.HasMatch(mol)
+        return {
+            "pains_alert": bool(pains_hit),
+            "brenk_alert": bool(brenk_hit),
+            "medchem_alerts_count": int(bool(pains_hit)) + int(bool(brenk_hit)),
+        }
+    except Exception:
+        return {"pains_alert": False, "brenk_alert": False, "medchem_alerts_count": 0}
 
 
 def compute_pocket_fit(mol_sdf_path, pocket_pdb_path, cutoff=4.0):
@@ -456,50 +420,58 @@ def rank_molecules(all_mols, weights=(0.40, 0.35, 0.15, 0.10),
         raise ValueError(
             f"rank_molecules weights must have 4 or 5 elements, got {len(weights)}")
 
-    for entry in all_mols:
-        vina = entry.get("vina_score", float("nan"))
-        qed_val = entry.get("qed", 0.0)
-        sa = entry.get("sa_score", 5.0)
-        n_heavy = entry.get("num_heavy_atoms", 0)
+    # Normalize weights to sum to 1.0 so combined_score stays bounded in [0, 1]
+    _w_raw_sum = w_vina + w_qed + w_sa + w_fit + w_aff
+    if _w_raw_sum > 0 and abs(_w_raw_sum - 1.0) > 1e-6:
+        w_vina /= _w_raw_sum
+        w_qed /= _w_raw_sum
+        w_sa /= _w_raw_sum
+        w_fit /= _w_raw_sum
+        w_aff /= _w_raw_sum
 
-        # Vina artifact detection
-        # Realistic range for drug-like molecules: -1 to -12 kcal/mol.
-        # Outside this range = Uni-Dock artifact.
+    # Detect whether ANY molecule in the batch has Boltz-2 affinity measured.
+    # If top-N were rescored, unscored molecules beyond top-N MUST NOT be renormalized
+    # upward (which previously let unscored molecules outrank rescored top-N hits!).
+    _batch_has_aff = any(
+        isinstance(e.get("boltz_affinity_prob_binder"), (int, float))
+        and e["boltz_affinity_prob_binder"] == e["boltz_affinity_prob_binder"]
+        for e in all_mols
+    )
+
+    def _to_float_or_nan(v):
+        if v is None:
+            return float("nan")
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return float("nan")
+
+    for entry in all_mols:
+        vina = _to_float_or_nan(entry.get("vina_score", float("nan")))
+        qed_val = _to_float_or_nan(entry.get("qed", float("nan")))
+        sa = _to_float_or_nan(entry.get("sa_score", float("nan")))
+        n_heavy = entry.get("num_heavy_atoms", 0) or 0
+
+        # Vina artifact detection: realistic drug-like range is [-12, -1] kcal/mol
         _missing_terms = []
         if vina != vina:  # NaN
-            # A missing measurement is NOT a score of zero. Substituting 0.0 here
-            # silently deleted the largest term (40%) from every molecule whose
-            # docking failed — and when Vina is absent from the env, that is ALL of
-            # them. Two runs on disk (23,138 and 6,157 molecules) have vina_score
-            # 0% populated and combined_score 100% populated: every one was ranked
-            # on QED+SA alone, with nothing recording that. Track it and
-            # renormalise below instead.
             vina_norm = 0.0
             _missing_terms.append("vina")
         elif vina > -1 or vina < -12:
-            # An artifact is an INVALID measurement, so it must be recorded as
-            # missing exactly like NaN. It was not, and this branch also rewrites
-            # entry["vina_score"] to NaN — so re-scoring the same data took the
-            # OTHER branch, which does renormalise, and the score jumped (0.41 ->
-            # 0.68) with no input change. Treat both paths identically.
             vina_norm = 0.0
+            vina = float("nan")
             entry["vina_score"] = float("nan")
             _missing_terms.append("vina")
         else:
             vina_norm = max(0.0, min(1.0, -vina / 12.0))
 
-        # Ligand efficiency (informational, not used in scoring)
-        if vina == vina and vina <= 0 and n_heavy and n_heavy > 0:
+        # Ligand efficiency (informational, never computed from discarded Vina artifacts)
+        if vina == vina and vina <= 0 and n_heavy > 0:
             vina_for_le = max(-12.0, vina)
             entry["ligand_efficiency"] = round(-vina_for_le / n_heavy, 3)
         else:
             entry["ligand_efficiency"] = float("nan")
 
-        # SA normalization. A NaN sa slipped through as sa_norm = 1.0 — Python's
-        # min(1.0, nan) returns 1.0 — so an unmeasured molecule scored PERFECT
-        # synthetic accessibility and outranked every real one. NaN QED had the
-        # mirror bug in the other direction (substituted 0.0, the worst score).
-        # Both are now recorded as missing and renormalised away.
         if sa == sa:
             sa_norm = max(0.0, min(1.0, 1.0 - (sa - 1.0) / 9.0))
         else:
@@ -510,17 +482,9 @@ def rank_molecules(all_mols, weights=(0.40, 0.35, 0.15, 0.10),
             _missing_terms.append("qed")
 
         # Pocket fit — compute if pocket PDB available and docked SDF exists
-        fit = entry.get("pocket_fit", float("nan"))
+        fit = _to_float_or_nan(entry.get("pocket_fit", float("nan")))
         if (fit != fit) and pocket_pdb:
             sdf_path = entry.get("sdf_path", "")
-            # pocket_fit measures how much of the molecule sits inside the pocket,
-            # so it is only meaningful if the coordinates are in the POCKET frame.
-            # De-novo tools (PocketFlow / PocketXMol / MolCRAFT) generate there, and
-            # a docked pose is by definition there. A LIBRARY compound that never
-            # produced a docked pose still carries the origin-centred coordinates
-            # RDKit wrote at embedding time — measuring those yields a real 0.0,
-            # which then scored as "sits entirely outside the pocket" rather than
-            # "not measured", silently penalising it on 10% of the score.
             _tool = str(entry.get("tool", "") or "")
             _pose_in_pocket = (str(sdf_path).endswith("_docked.sdf")
                                or not _tool.startswith("library"))
@@ -530,22 +494,23 @@ def rank_molecules(all_mols, weights=(0.40, 0.35, 0.15, 0.10),
             else:
                 entry["pocket_fit"] = float("nan")
 
-        # Rescale pocket_fit: 0.5-1.0 → 0-1 (makes it discriminating)
-        if isinstance(fit, (int, float)) and fit == fit:
+        # Rescale pocket_fit: 0.5-1.0 -> 0-1
+        if fit == fit:
             fit_norm = max(0.0, min(1.0, (fit - 0.5) / 0.5))
         else:
             fit_norm = 0.0
             _missing_terms.append("pocket_fit")
 
-        # Boltz-2 affinity probability (0-1). NaN -> 0 contribution
-        # (same pass-through convention as vina/fit).
-        prob = entry.get("boltz_affinity_prob_binder", float("nan"))
-        if isinstance(prob, (int, float)) and prob == prob:
-            prob_norm = max(0.0, min(1.0, float(prob)))
+        # Boltz-2 affinity probability (0-1)
+        prob = _to_float_or_nan(entry.get("boltz_affinity_prob_binder", float("nan")))
+        _aff_missing = False
+        if prob == prob:
+            prob_norm = max(0.0, min(1.0, prob))
         else:
             prob_norm = 0.0
             if w_aff:
                 _missing_terms.append("boltz_affinity")
+                _aff_missing = True
 
         _score = (
             w_vina * vina_norm +
@@ -554,22 +519,24 @@ def rank_molecules(all_mols, weights=(0.40, 0.35, 0.15, 0.10),
             w_fit * fit_norm +
             w_aff * prob_norm
         )
-        # Renormalise over the terms actually measured, so a molecule with no
-        # docking score is not silently capped below one that has it. Matches
-        # compute_combined_score() in generate_binders.py, which does the same for
-        # a missing Rosetta dG.
-        _w_missing = ((w_vina if "vina" in _missing_terms else 0.0)
-                      + (w_fit if "pocket_fit" in _missing_terms else 0.0)
-                      + (w_aff if "boltz_affinity" in _missing_terms else 0.0)
-                      + (w_sa if "sa" in _missing_terms else 0.0)
-                      + (w_qed if "qed" in _missing_terms else 0.0))
+        # Renormalize missing terms ONLY when that term is missing across the board
+        # (e.g., Vina unavailable) — NEVER renormalize missing boltz_affinity upward
+        # for unscored tail molecules when top-N were rescored!
+        _w_renorm_missing = (
+            (w_vina if "vina" in _missing_terms else 0.0)
+            + (w_fit if "pocket_fit" in _missing_terms else 0.0)
+            + (w_aff if (_aff_missing and not _batch_has_aff) else 0.0)
+            + (w_sa if "sa" in _missing_terms else 0.0)
+            + (w_qed if "qed" in _missing_terms else 0.0)
+        )
         _w_total = w_vina + w_qed + w_sa + w_fit + w_aff
-        _w_kept = _w_total - _w_missing
-        if _missing_terms and _w_kept > 0:
-            _score *= _w_total / _w_kept
-        entry["combined_score"] = _score
-        # Recorded per molecule so a ranking can never again look complete when
-        # its dominant term was never measured.
+        _w_kept = _w_total - _w_renorm_missing
+        if _w_kept <= 0:
+            entry["combined_score"] = float("nan")
+        else:
+            if _w_renorm_missing > 0:
+                _score *= _w_total / _w_kept
+            entry["combined_score"] = round(_score, 6)
         entry["score_terms_missing"] = ",".join(_missing_terms)
 
     # A run where a weighted term was never measured for ANY molecule is not a
@@ -596,10 +563,19 @@ def rank_molecules(all_mols, weights=(0.40, 0.35, 0.15, 0.10),
                       f"their scores were renormalised over the remaining terms.",
                       file=_sys.stderr, flush=True)
 
-    # Sort by combined score descending
-    all_mols.sort(key=lambda x: x.get("combined_score", 0), reverse=True)
+    # Sort by combined score descending (NaN sinks to bottom)
+    all_mols.sort(
+        key=lambda x: (
+            x.get("combined_score", -1.0)
+            if isinstance(x.get("combined_score"), (int, float))
+            and x.get("combined_score") == x.get("combined_score")
+            else -1.0
+        ),
+        reverse=True,
+    )
     for i, entry in enumerate(all_mols):
-        entry["rank"] = i + 1
+        cs = entry.get("combined_score")
+        entry["rank"] = (i + 1) if (isinstance(cs, (int, float)) and cs == cs) else None
 
     return all_mols
 
@@ -643,8 +619,13 @@ def write_mol_status_json(path, args, tool_results, all_mols, ranked, script):
         # term is missing for everything is a different ranking than it looks.
         "score_terms_missing": missing,
     }
+    if getattr(args, "dry_run", False):
+        return 0
     try:
-        Path(path).write_text(json.dumps(status, indent=2, default=str))
+        p = Path(path)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(status, indent=2, default=str))
+        os.replace(tmp, p)
     except Exception as e:
         print(f"[status] could not write {path}: {e}", file=sys.stderr)
     if not ranked:

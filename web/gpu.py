@@ -2,7 +2,7 @@
 
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 _cache: list = []
 _cache_time: float = 0.0
@@ -23,11 +23,11 @@ class GPUStatus:
 
 
 def query_gpus() -> list[GPUStatus]:
-    """Parse nvidia-smi output. Cached for 5 seconds."""
+    """Parse nvidia-smi output. Cached for 5 seconds; returns fresh copies so callers cannot mutate cache."""
     global _cache, _cache_time
     now = time.time()
     if _cache and (now - _cache_time) < _CACHE_TTL:
-        return _cache
+        return [replace(g) for g in _cache]
 
     try:
         result = subprocess.run(
@@ -55,9 +55,9 @@ def query_gpus() -> list[GPUStatus]:
             gpus.append(gpu)
         _cache = gpus
         _cache_time = now
-        return gpus
+        return [replace(g) for g in gpus]
     except Exception:
-        return _cache or []
+        return [replace(g) for g in _cache] if _cache else []
 
 
 def invalidate_cache():

@@ -181,7 +181,7 @@ def _site_ca_coords(model, site_pairs):
     for chain_id, resnums in by_chain.items():
         if chain_id in [c.id for c in model]:
             for res in model[chain_id]:
-                if res.id[1] in resnums:
+                if res.id[0] == " " and res.id[1] in resnums:
                     found.add((chain_id, res.id[1]))
     missing = [p for p in site_pairs if tuple(p) not in found]
     if missing:

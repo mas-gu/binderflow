@@ -58,15 +58,21 @@ class ProteaFlowConfig:
             with open(_CONFIG_PATH) as f:
                 self._raw = yaml.safe_load(f) or {}
 
-        # Resolve base directories (env var > config > default)
-        self.software_dir = os.environ.get(
-            "BINDER_SOFTWARE_DIR",
-            self._raw.get("software_dir", _GENERIC_DEFAULTS["software_dir"]))
+        # Resolve base directories (PROTEAFLOW_* > BINDER_* > config.yaml > defaults)
+        self.software_dir = (
+            os.environ.get("PROTEAFLOW_SOFTWARE_DIR")
+            or os.environ.get("BINDER_SOFTWARE_DIR")
+            or self._raw.get("software_dir")
+            or _GENERIC_DEFAULTS["software_dir"]
+        )
         self.software_dir = os.path.expanduser(self.software_dir)
 
-        self.weights_dir = os.environ.get(
-            "BINDER_WEIGHTS_DIR",
-            self._raw.get("weights_dir", _GENERIC_DEFAULTS["weights_dir"]))
+        self.weights_dir = (
+            os.environ.get("PROTEAFLOW_WEIGHTS_DIR")
+            or os.environ.get("BINDER_WEIGHTS_DIR")
+            or self._raw.get("weights_dir")
+            or _GENERIC_DEFAULTS["weights_dir"]
+        )
         self.weights_dir = os.path.expanduser(self.weights_dir)
 
         # Context for ${var} expansion
@@ -77,22 +83,18 @@ class ProteaFlowConfig:
 
         # Resolve tool paths
         self._tools = {}
-        for key, val in self._raw.get("tools", {}).items():
+        for key, val in (self._raw.get("tools") or {}).items():
             self._tools[key] = _expand(str(val), self._context)
 
         # Resolve conda env paths
         self._conda_envs = {}
-        for key, val in self._raw.get("conda_envs", {}).items():
-            # _expand() runs on tools: and web: but was skipped here, so a
-            # conda_envs entry written as ${software_dir}/envs/foo stayed literal
-            # and conda_run_args() passed the raw "${software_dir}/..." string
-            # straight to `conda run`.
+        for key, val in (self._raw.get("conda_envs") or {}).items():
             self._conda_envs[key] = os.path.expanduser(
                 _expand(str(val), self._context))
 
         # Web settings
         self._web = {}
-        for key, val in self._raw.get("web", {}).items():
+        for key, val in (self._raw.get("web") or {}).items():
             self._web[key] = _expand(str(val), self._context)
 
     def tool(self, key: str, env_var: Optional[str] = None,
@@ -101,7 +103,7 @@ class ProteaFlowConfig:
         if env_var:
             val = os.environ.get(env_var)
             if val:
-                return val
+                return _expand(val, self._context)
         val = self._tools.get(key)
         if val:
             return val

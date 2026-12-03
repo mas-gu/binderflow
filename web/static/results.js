@@ -113,12 +113,19 @@ function initFilterPanel() {
     document.getElementById('filter-reset')?.addEventListener('click', resetFilters);
 }
 
+function _numInput(id, fallback) {
+    const el = document.getElementById(id);
+    if (!el) return fallback;
+    const v = parseFloat(el.value);
+    return Number.isFinite(v) ? v : fallback;
+}
+
 function readFiltersAndApply() {
-    filterState.min_combined = parseFloat(document.getElementById('f-min-combined')?.value) || -10;
-    filterState.min_iptm = parseFloat(document.getElementById('f-min-iptm')?.value) || 0;
-    filterState.min_plddt = parseFloat(document.getElementById('f-min-plddt')?.value) || 0;
-    filterState.max_dg = parseFloat(document.getElementById('f-max-dg')?.value) || 100;
-    filterState.max_site_pae = parseFloat(document.getElementById('f-max-site-pae')?.value) || 50;
+    filterState.min_combined = _numInput('f-min-combined', -10);
+    filterState.min_iptm = _numInput('f-min-iptm', 0);
+    filterState.min_plddt = _numInput('f-min-plddt', 0);
+    filterState.max_dg = _numInput('f-max-dg', 100);
+    filterState.max_site_pae = _numInput('f-max-site-pae', 50);
     filterState.active_tools = [...document.querySelectorAll('.tool-cb:checked')].map(cb => cb.dataset.tool);
     const ss = document.querySelector('input[name="filter_ss"]:checked');
     filterState.ss_bias = ss ? ss.value : 'any';
@@ -162,22 +169,28 @@ function initGrid() {
     const allCols = Object.keys(allData[0] || {});
     allCols.forEach(c => { colArrays[c] = allData.map(r => r[c]); });
 
-    const columnDefs = allCols
-        .filter(c => DEFAULT_COLUMNS.includes(c) || c === 'binder_sequence')
-        .map(c => ({
-            field: c, headerName: c, sortable: true, filter: true, resizable: true,
-            width: c === 'binder_sequence' ? 200 : c === 'design_id' ? 180 : 110,
-            hide: c === 'binder_sequence',
-            cellStyle: params => {
-                const bg = scoreColor(c, params.value, colArrays[c]);
-                return bg ? { backgroundColor: bg } : null;
-            },
-            valueFormatter: params => {
-                if (params.value == null) return '';
-                if (typeof params.value === 'number' && params.value.toFixed) return params.value.toFixed(3);
-                return params.value;
-            },
-        }));
+    // Order default columns first, then expose ALL remaining CSV columns via Column Chooser
+    const orderedCols = [
+        ...DEFAULT_COLUMNS.filter(c => allCols.includes(c)),
+        ...allCols.filter(c => !DEFAULT_COLUMNS.includes(c)),
+    ];
+
+    const columnDefs = orderedCols.map(c => ({
+        field: c, headerName: c, sortable: true, filter: true, resizable: true,
+        width: c === 'binder_sequence' ? 200 : c === 'design_id' ? 180 : 115,
+        hide: !DEFAULT_COLUMNS.includes(c),
+        cellStyle: params => {
+            const bg = scoreColor(c, params.value, colArrays[c]);
+            return bg ? { backgroundColor: bg } : null;
+        },
+        valueFormatter: params => {
+            if (params.value == null) return '';
+            if (typeof params.value === 'number' && params.value.toFixed) {
+                return Number.isInteger(params.value) ? String(params.value) : params.value.toFixed(3);
+            }
+            return params.value;
+        },
+    }));
 
     const gridDiv = document.getElementById('rankings-grid');
     gridApi = agGrid.createGrid(gridDiv, {
@@ -187,6 +200,112 @@ function initGrid() {
         onRowClicked: (e) => selectDesign(e.data),
         animateRows: true, theme: 'legacy',
     });
+
+    // Wire dynamic Column Chooser popover (exposes all 100+ CSV metrics)
+    const colBtn = document.getElementById('col-chooser-btn');
+    const colMenu = document.getElementById('col-chooser-menu');
+    const colList = document.getElementById('col-chooser-list');
+    if (colBtn && colMenu && colList) {
+        colList.innerHTML = '';
+        orderedCols.forEach(c => {
+            const lbl = document.createElement('label');
+            lbl.className = 'flex items-center gap-2 text-xs py-0.5 cursor-pointer hover:text-white text-slate-300';
+            const checked = DEFAULT_COLUMNS.includes(c) ? 'checked' : '';
+            lbl.innerHTML = `<input type="checkbox" ${checked} data-col="${c}" class="col-toggle-cb border-slate-600"><span>${c}</span>`;
+            colList.appendChild(lbl);
+        });
+        colList.querySelectorAll('.col-toggle-cb').forEach(cb => {
+            cb.addEventListener('change', () => {
+                gridApi.setColumnsVisible([cb.dataset.col], cb.checked);
+            });
+        });
+        colBtn.addEventListener('click', () => colMenu.classList.toggle('hidden'));
+    }
+}
+
+function _escHtml(s) {
+    return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+async function loadJudgementScorecard() {
+    const profile = document.getElementById('judgement-profile')?.value || 'minibinder_default';
+    const plateSize = document.getElementById('judgement-plate-size')?.value || '48';
+    const container = document.getElementById('judgement-table-body');
+    const summaryEl = document.getElementById('judgement-summary');
+    if (!container) return;
+    container.innerHTML = '<tr><td colspan="10" class="p-4 text-center text-slate-400">Computing multi-axis scorecard...</td></tr>';
+    try {
+        const resp = await fetch(`/api/results/${JOB_ID}/scorecard?profile=${encodeURIComponent(profile)}&plate_size=${encodeURIComponent(plateSize)}`);
+        const data = await resp.json();
+        if (!resp.ok) {
+            container.innerHTML = `<tr><td colspan="10" class="p-4 text-red-400">${_escHtml(data.detail || 'Error')}</td></tr>`;
+            return;
+        }
+        const plateSet = new Set(data.plate_ids || []);
+        const s = data.summary || {};
+        if (summaryEl) {
+            summaryEl.innerHTML =
+                `<span class="px-2 py-0.5 rounded bg-emerald-900/40 text-emerald-300">PASS: ${s.PASS || 0}</span>` +
+                `<span class="px-2 py-0.5 rounded bg-amber-900/40 text-amber-300">WARN: ${s.WARN || 0}</span>` +
+                `<span class="px-2 py-0.5 rounded bg-slate-800 text-slate-300">INCOMPLETE: ${s.INCOMPLETE || 0}</span>` +
+                `<span class="px-2 py-0.5 rounded bg-red-900/40 text-red-300">FAIL: ${s.FAIL || 0}</span>` +
+                `<span class="px-2 py-0.5 rounded bg-blue-900/40 text-blue-300">QD Plate: ${plateSet.size} wells</span>`;
+        }
+        const badge = (axObj) => {
+            const st = axObj?.status || 'UNMEASURED';
+            const sc = axObj?.score;
+            const fails = (axObj?.fails || []).join(', ');
+            const cls = st === 'PASS' ? 'bg-emerald-900/50 text-emerald-300'
+                : st === 'WARN' ? 'bg-amber-900/50 text-amber-300'
+                : st === 'FAIL' ? 'bg-red-900/50 text-red-300'
+                : 'bg-slate-800 text-slate-500';
+            const txt = sc != null ? `${st} ${(sc * 100).toFixed(0)}` : st;
+            const tip = fails ? ` title="${_escHtml('Failed gates: ' + fails)}"` : '';
+            return `<span class="text-[11px] px-1.5 py-0.5 rounded ${cls}"${tip}>${_escHtml(txt)}</span>`;
+        };
+        const rows = (data.scorecards || []).slice().sort((a, b) => {
+            const ord = { PASS: 0, WARN: 1, INCOMPLETE: 2, FAIL: 3 };
+            const d0 = (ord[a.judgement_verdict] ?? 4) - (ord[b.judgement_verdict] ?? 4);
+            if (d0 !== 0) return d0;
+            return (b.judgement_score ?? -1) - (a.judgement_score ?? -1);
+        });
+        container.innerHTML = rows.slice(0, 200).map(r => {
+            const ax = r.axes || {};
+            const inPlate = plateSet.has(r.design_id)
+                ? '<span class="text-[11px] px-1.5 py-0.5 rounded bg-blue-900/60 text-blue-300 ml-1">PLATE</span>'
+                : '';
+            const gateBadge = r.failed_gates
+                ? `<span class="text-[10px] px-1 py-0.5 rounded bg-red-950 text-red-300 ml-1" title="${_escHtml(r.failed_gates)}">GATE</span>`
+                : '';
+            const js = r.judgement_score != null && !Number.isNaN(r.judgement_score)
+                ? Number(r.judgement_score).toFixed(3) : '--';
+            return `<tr class="border-b border-slate-800 hover:bg-slate-800/60 cursor-pointer" data-design-id="${_escHtml(r.design_id)}">
+                <td class="px-2 py-1.5 font-mono text-xs text-slate-200">${_escHtml(r.design_id)}${inPlate}${gateBadge}</td>
+                <td class="px-2 py-1.5 text-xs text-slate-400">${_escHtml(r.tool || '')}</td>
+                <td class="px-2 py-1.5 text-xs font-semibold text-blue-400">${js}</td>
+                <td class="px-2 py-1.5 text-xs text-slate-300">${r.pareto_front ?? '--'}</td>
+                <td class="px-2 py-1.5">${badge(ax.interface_confidence)}</td>
+                <td class="px-2 py-1.5">${badge(ax.epitope_precision)}</td>
+                <td class="px-2 py-1.5">${badge(ax.fold_stability)}</td>
+                <td class="px-2 py-1.5">${badge(ax.interface_physics)}</td>
+                <td class="px-2 py-1.5">${badge(ax.developability)}</td>
+                <td class="px-2 py-1.5">${badge(ax.biological_context)}</td>
+            </tr>`;
+        }).join('');
+        // Click any row to jump to Detail + 3D viewer
+        container.querySelectorAll('tr[data-design-id]').forEach(tr => {
+            tr.addEventListener('click', () => {
+                const did = tr.dataset.designId;
+                const match = allData.find(d => d.design_id === did);
+                if (match) {
+                    selectDesign(match);
+                    document.querySelector('.tab-btn[data-tab="detail"]')?.click();
+                }
+            });
+        });
+    } catch (err) {
+        container.innerHTML = `<tr><td colspan="10" class="p-4 text-red-400">Failed to load scorecard: ${_escHtml(err.message)}</td></tr>`;
+    }
 }
 
 function updateGrid() {
@@ -917,7 +1036,13 @@ function initRerankForm() {
         parts.push('--site "' + form.site.value + '"');
         parts.push('--results_dir ' + form.results_dir.value);
         parts.push('--out_dir ' + form.results_dir.value + '/reranked_' + form.rr_suffix.value);
-        parts.push('--rank_only');
+        if (form.reprediction?.checked) {
+            parts.push('--reprediction');
+            const plddt = form.esmfold_plddt_threshold?.value;
+            if (plddt && plddt !== '80') parts.push('--esmfold_plddt_threshold ' + plddt);
+        } else {
+            parts.push('--rank_only');
+        }
         parts.push('--score_weights ' + form.score_weights.value);
         parts.push('--ss_bias ' + (form.ss_bias.value || 'balanced'));
         if (form.no_cys.checked) parts.push('--no_cys');
@@ -926,11 +1051,6 @@ function initRerankForm() {
             if (form[f]?.value) parts.push('--' + f + ' ' + form[f].value);
         });
         if (form.plip_top.value) parts.push('--plip_top ' + form.plip_top.value);
-        if (form.reprediction?.checked) {
-            parts.push('--reprediction');
-            const plddt = form.esmfold_plddt_threshold?.value;
-            if (plddt && plddt !== '80') parts.push('--esmfold_plddt_threshold ' + plddt);
-        }
         const out = document.getElementById('rr-dryrun-output');
         out.textContent = parts.join(' \\\n  ');
         out.classList.remove('hidden');
@@ -974,6 +1094,10 @@ function initTabs() {
             } else if (tab === 'scatter' && filteredData.length) {
                 updateScatter();
             }
+            // Lazy-load Multi-Axis Judgement Scorecard tab
+            if (tab === 'judgement') {
+                loadJudgementScorecard();
+            }
             // Initialize Live Rerank lazily on first view
             if (tab === 'livererank' && window.LiveRerank) {
                 window.LiveRerank.init();
@@ -1009,7 +1133,17 @@ async function loadData() {
     initDetailControls();
     initFilterPanel();
     initFilterToggle();
-    updateFilterStatus();
+    // Apply default filters immediately so unranked designs respect unchecked #f-include-unranked
+    applyFilters();
+    document.getElementById('judgement-profile')?.addEventListener('change', loadJudgementScorecard);
+    document.getElementById('judgement-plate-size')?.addEventListener('change', loadJudgementScorecard);
+    const _exportPlate = (ext) => {
+        const profile = document.getElementById('judgement-profile')?.value || 'minibinder_default';
+        const plateSize = document.getElementById('judgement-plate-size')?.value || '48';
+        window.location.href = `/api/results/${JOB_ID}/plate.${ext}?profile=${encodeURIComponent(profile)}&plate_size=${encodeURIComponent(plateSize)}`;
+    };
+    document.getElementById('btn-export-plate-csv')?.addEventListener('click', () => _exportPlate('csv'));
+    document.getElementById('btn-export-plate-fasta')?.addEventListener('click', () => _exportPlate('fasta'));
 }
 
 // Boot

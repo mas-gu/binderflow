@@ -69,11 +69,18 @@ async def create_job(
     bindcraft2_modality: str = Form("binder"),
     n_tag: str = Form(""),
     c_tag: str = Form(""),
-    # Molecule-specific params (optional, only used when job_type="molecule")
+    # Molecule-specific params (optional, only used when job_type="molecule"/"mol_rerank")
     library: str = Form(""),
     no_vina: str = Form(""),
-    pocket_dist: str = Form("8.0"),
+    pocket_dist: str = Form("10.0"),
     max_atoms: str = Form("35"),
+    # Molecule rerank hard filters (previously undeclared -> silently dropped by FastAPI!)
+    min_qed: float = Form(None),
+    max_sa: float = Form(None),
+    min_pocket_fit: float = Form(None),
+    mw_range: str = Form(""),
+    min_vina: float = Form(None),
+    max_vina: float = Form(None),
     # Boltz-2 affinity rescoring (mol_rerank only)
     boltz_affinity: bool = Form(False),
     boltz_affinity_top: int = Form(100),
@@ -140,7 +147,10 @@ async def create_job(
         shutil.rmtree(scratch, ignore_errors=True)
     elif target and target.filename:
         upload_dir.mkdir(parents=True, exist_ok=True)
-        target_file = str(upload_dir / target.filename)
+        safe_fname = Path(target.filename).name
+        if not safe_fname or safe_fname in (".", ".."):
+            raise HTTPException(400, "Invalid upload filename")
+        target_file = str(upload_dir / safe_fname)
         content = await target.read()
         with open(target_file, "wb") as f:
             f.write(content)
@@ -181,7 +191,11 @@ async def create_job(
     if not project or not project.strip():
         project = "unassigned"
     if out_dir_override:
-        out_dir = out_dir_override
+        resolved_out = Path(out_dir_override).resolve()
+        allowed_bases = (OUTPUTS_BASE.resolve(), MOLECULE_OUTPUTS_BASE.resolve())
+        if not any(resolved_out.is_relative_to(base) for base in allowed_bases):
+            raise HTTPException(403, "out_dir_override must reside within configured outputs directory")
+        out_dir = str(resolved_out)
     else:
         safe_project = _sanitize_name(project)
         if job_type in ("molecule", "mol_rerank"):
@@ -242,6 +256,12 @@ async def create_job(
     elif job_type == "mol_rerank":
         params["pocket_dist"] = pocket_dist
         params["score_weights"] = score_weights
+        params["min_qed"] = min_qed
+        params["max_sa"] = max_sa
+        params["min_pocket_fit"] = min_pocket_fit
+        params["mw_range"] = mw_range.strip() if mw_range else None
+        params["min_vina"] = min_vina
+        params["max_vina"] = max_vina
         params["boltz_affinity"] = boltz_affinity
         if boltz_affinity:
             params["boltz_affinity_top"] = boltz_affinity_top
@@ -258,7 +278,7 @@ async def create_job(
         target_file=target_file,
         site=site,
         length=length,
-        tools=tools,
+        tools=params["tools"],
         mode=mode,
         params=params,
         out_dir=out_dir,
@@ -337,11 +357,9 @@ async def skip_tool(job_id: str, tool: str):
     terminates the running subprocess when found. Only affects the
     current generation step — validation steps are not skippable.
     """
-    VALID_TOOLS = {"rfdiffusion", "rfdiffusion3", "boltzgen", "bindcraft", "bindcraft2", "pxdesign",
-                   "proteina", "proteina_complexa",
-                   "pocketflow", "molcraft", "pocketxmol", "pocket2mol", "decompdiff"}
+    VALID_TOOLS = set(DEFAULT_TOOLS) | set(MOLECULE_TOOLS)
     if tool not in VALID_TOOLS:
-        raise HTTPException(400, f"Invalid tool: {tool}. Must be one of {VALID_TOOLS}")
+        raise HTTPException(400, f"Invalid tool: {tool}. Must be one of {sorted(VALID_TOOLS)}")
 
     job = await database.get_job(job_id)
     if not job:

@@ -38,6 +38,7 @@
 <div class="border-b border-slate-700 mb-4">
     <div class="flex gap-1">
         <button class="tab-btn active px-4 py-2 text-sm rounded-t border-b-2 border-blue-500 text-blue-400" data-tab="rankings">Rankings</button>
+        <button class="tab-btn px-4 py-2 text-sm rounded-t border-b-2 border-transparent text-cyan-400 hover:text-cyan-300" data-tab="judgement">Multi-Axis Judgement</button>
         <button class="tab-btn px-4 py-2 text-sm rounded-t border-b-2 border-transparent text-slate-400 hover:text-white" data-tab="scatter">Scatter</button>
         <button class="tab-btn px-4 py-2 text-sm rounded-t border-b-2 border-transparent text-slate-400 hover:text-white" data-tab="radar">Radar</button>
         <button class="tab-btn px-4 py-2 text-sm rounded-t border-b-2 border-transparent text-slate-400 hover:text-white" data-tab="tools">Tools</button>
@@ -55,7 +56,56 @@
 
         <!-- Rankings -->
         <div id="tab-rankings" class="tab-panel">
+            <div class="flex justify-end mb-2 relative">
+                <button id="col-chooser-btn" class="bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs px-3 py-1 rounded text-slate-300">Columns...</button>
+                <div id="col-chooser-menu" class="hidden absolute right-0 top-8 z-30 bg-slate-900 border border-slate-700 rounded-lg p-3 w-64 max-h-80 overflow-y-auto">
+                    <p class="text-xs font-semibold text-slate-400 mb-2">Toggle CSV Columns</p>
+                    <div id="col-chooser-list" class="space-y-0.5"></div>
+                </div>
+            </div>
             <div id="rankings-grid" class="ag-theme-alpine-dark" style="height: 600px; width: 100%;"></div>
+        </div>
+
+        <!-- Multi-Axis Judgement Scorecard -->
+        <div id="tab-judgement" class="tab-panel hidden">
+            <div class="flex flex-wrap gap-3 mb-3 items-center bg-slate-900 border border-slate-700 rounded-lg p-3">
+                <label class="text-xs text-slate-400">Profile:</label>
+                <select id="judgement-profile" class="bg-slate-800 border border-slate-600 rounded px-2 py-1 text-xs">
+                    <option value="minibinder_default">Standard Minibinder</option>
+                    <option value="beta_sheet_binder">Beta-Sheet Binder</option>
+                    <option value="strict_therapeutic">Strict Order-Ready</option>
+                    <option value="ph_selective">pH-Selective</option>
+                    <option value="cross_reactive">Ortholog Cross-Reactive</option>
+                </select>
+                <label class="text-xs text-slate-400 ml-2">QD Plate Size:</label>
+                <select id="judgement-plate-size" class="bg-slate-800 border border-slate-600 rounded px-2 py-1 text-xs">
+                    <option value="24">24 wells</option>
+                    <option value="48" selected>48 wells</option>
+                    <option value="96">96 wells</option>
+                </select>
+                <button id="btn-export-plate-csv" type="button" class="px-2.5 py-1 text-xs rounded bg-blue-900/50 hover:bg-blue-800/70 text-blue-200 border border-blue-700/60">Export Plate CSV</button>
+                <button id="btn-export-plate-fasta" type="button" class="px-2.5 py-1 text-xs rounded bg-emerald-900/50 hover:bg-emerald-800/70 text-emerald-200 border border-emerald-700/60">Export Plate FASTA</button>
+                <div id="judgement-summary" class="flex flex-wrap gap-2 ml-auto text-xs"></div>
+            </div>
+            <div class="bg-slate-900 border border-slate-700 rounded-lg overflow-x-auto max-h-[560px] overflow-y-auto">
+                <table class="w-full text-left border-collapse">
+                    <thead class="bg-slate-800 text-xs text-slate-400 sticky top-0">
+                        <tr>
+                            <th class="px-2 py-2">Design</th>
+                            <th class="px-2 py-2">Tool</th>
+                            <th class="px-2 py-2">Judge</th>
+                            <th class="px-2 py-2">Pareto</th>
+                            <th class="px-2 py-2">Confidence</th>
+                            <th class="px-2 py-2">Epitope</th>
+                            <th class="px-2 py-2">Fold</th>
+                            <th class="px-2 py-2">Physics</th>
+                            <th class="px-2 py-2">Develop.</th>
+                            <th class="px-2 py-2">Context</th>
+                        </tr>
+                    </thead>
+                    <tbody id="judgement-table-body"></tbody>
+                </table>
+            </div>
         </div>
 
         <!-- Scatter -->

@@ -80,29 +80,27 @@ New validation outputs go to out_dir/validation/.
 
 import argparse
 import csv
+import json
 import re
 import sys
-import time
 from pathlib import Path
 
-# Import from generate_binders — has all features including
-# SS bias, geometric filter, populate_binder_ss, batch Boltz-2, multi-GPU
+# Import from generate_binders — single source of truth for validation & ranking
 from generate_binders import (
     # Constants
-    ALL_TOOLS, TOOL_COLORS, PROTEINA_DIR,
-    PROTEINA_COMPLEXA_DIR, PROTEINA_COMPLEXA_VENV,
+    ALL_TOOLS, PROTEINA_COMPLEXA_DIR,
     IPTM_NATIVE_TOOLS, BACKBONE_ONLY_TOOLS,
-    SS_BIAS_PARAMS,
     # Helpers
-    log, run_cmd, _safe_float, _get_tool_from_design_id,
+    log, _safe_float, _get_tool_from_design_id,
     extract_pdb_chain_info, extract_cif_chain_info, get_chain_info,
-    parse_site, parse_length, parse_score_weights,
-    # Metrics loaders
-    _load_boltzgen_metrics, _load_bindcraft_metrics,
+    parse_site, parse_score_weights,
+    # Metrics loaders & BoltzGen helpers (no verbatim duplication)
+    _load_boltzgen_metrics, _boltzgen_metrics_index, _boltzgen_lookup,
+    _load_bindcraft_metrics,
     parse_bindcraft2_outputs,
     pdb_chain_seq, pick_binder_chain_by_identity,
     apply_post_rank_filter,
-    write_status_json, classify_failure,
+    write_status_json,
     # Validation + filtering
     validate_boltz_monomer, validate_boltz, rosetta_score_interfaces, compute_refolding_rmsd,
     compute_solubility,
@@ -110,10 +108,12 @@ from generate_binders import (
     compute_binder_compactness,
     sanitize_target_pdb,
     # Ranking + output
-    compute_combined_score, rank_designs,
+    rank_designs,
     write_rankings_csv, copy_top_designs, plot_dashboard,
     run_plip_analysis,
 )
+from proteaflow.judgement.pae_metrics import compute_all_pae_metrics as _compute_pae_sota
+from proteaflow.judgement.axes import evaluate_campaign as _evaluate_campaign
 
 
 # ── Design collectors (scan existing outputs) ────────────────────────────────
@@ -146,7 +146,10 @@ def collect_rfdiffusion(tool_dir):
             elif current_header and line.strip():
                 m_conf = re.search(r"overall_confidence=([0-9.]+)", current_header)
                 m_rec = re.search(r"seq_rec=([0-9.]+)", current_header)
-                conf = float(m_conf.group(1)) if m_conf else 0.0
+                if not m_conf:
+                    current_header = None
+                    continue  # skip input template header (no overall_confidence)
+                conf = float(m_conf.group(1))
                 seq_rec = float(m_rec.group(1)) if m_rec else float("nan")
                 if conf > best_conf:
                     best_conf = conf
@@ -166,53 +169,6 @@ def collect_rfdiffusion(tool_dir):
             })
 
     return designs
-
-
-def _boltzgen_metrics_index(metrics_csv):
-    """Map every usable key -> design_to_target_iptm from BoltzGen's metrics CSV.
-
-    The CSV has NO `name` column — it has `id` ("design_35_1") and `file_name`
-    ("design_35_1.cif"). Reading row["name"] therefore keyed every row on "" and
-    `iptm_scores.get(cif.stem)` never hit, so EVERY BoltzGen design got
-    native_score = 0.0000 (verified: 50/50 zeros in a real run).
-
-    The ranked CIFs are also renamed with a `rankNN_` prefix
-    ("rank01_design_35_1.cif"), so the lookup must strip that too.
-    """
-    import csv as _csv
-    from pathlib import Path as _P
-    idx = {}
-    try:
-        with open(metrics_csv) as fh:
-            for row in _csv.DictReader(fh):
-                raw = (row.get("design_to_target_iptm") or row.get("iptm")
-                       or row.get("iPTM") or "")
-                try:
-                    val = float(raw)
-                except (TypeError, ValueError):
-                    continue
-                for k in (row.get("id"), row.get("name"),
-                          _P(row["file_name"]).stem if row.get("file_name") else None):
-                    if k:
-                        idx[str(k)] = val
-    except (OSError, IOError):
-        pass
-    return idx
-
-
-def _boltzgen_lookup(idx, stem, default=0.0):
-    """iPTM for a ranked BoltzGen CIF stem, tolerating the `rankNN_` prefix."""
-    if not idx or not stem:
-        return default
-    if stem in idx:
-        return idx[stem]
-    bare = re.sub(r"^rank\d+_", "", str(stem))
-    if bare in idx:
-        return idx[bare]
-    for k, v in idx.items():
-        if k and k in stem:
-            return v
-    return default
 
 
 def collect_boltzgen(tool_dir, chain_id="A", target_path=None):
@@ -631,7 +587,8 @@ def collect_proteina_complexa(tool_dir, chain_id="A", target_path=None):
                             if val:
                                 entry[pc_key] = _safe_float(val)
                         if entry:
-                            eval_metrics[sample_id] = entry
+                            if entry:
+                                eval_metrics.setdefault(sample_id, {}).update(entry)
             except Exception:
                 pass
 
@@ -662,7 +619,8 @@ def collect_proteina_complexa(tool_dir, chain_id="A", target_path=None):
                                 val = row.get(csv_col, "")
                                 if val:
                                     entry[pc_key] = _safe_float(val)
-                            eval_metrics[sample_id] = entry
+                            if entry:
+                                eval_metrics.setdefault(sample_id, {}).update(entry)
                 except Exception:
                     pass
 
@@ -966,7 +924,8 @@ def load_existing_esmfold(designs, val_dir, restrict_to_source=False):
 
 def load_existing_boltz(designs, val_dir, site_row_indices=None,
                         restrict_to_source=False, n_tag="", c_tag="",
-                        target_seq=None, site_resnums=None, holo_ligands=None):
+                        target_seq=None, site_resnums=None, holo_ligands=None,
+                        force_site=False, site_max_distance=6.0):
     """Check for existing Boltz validation results and populate boltz_* fields.
 
     Parameters
@@ -1027,7 +986,8 @@ def load_existing_boltz(designs, val_dir, site_row_indices=None,
                 try:
                     from generate_binders import _boltz_input_key as _bik
                     _want = _bik(target_seq, d.get("binder_sequence", ""),
-                                 n_tag, c_tag, site_resnums, False, 6.0, None)
+                                 n_tag, c_tag, site_resnums, force_site,
+                                 site_max_distance, holo_ligands or None)
                     if _ck != _want:
                         _n_key_mismatch[0] += 1
                 except Exception:
@@ -1096,7 +1056,12 @@ def load_existing_boltz(designs, val_dir, site_row_indices=None,
         d["boltz_complex_pde"] = conf.get("complex_pde", float("nan"))
         d["boltz_complex_ipde"] = conf.get("complex_ipde", float("nan"))
 
-        # Binder pLDDT from per-token array
+        # Binder pLDDT from per-token array (excluding terminal tags)
+        _n_tag_len = len(n_tag)
+        _c_tag_len = len(c_tag)
+        _core_blen = len(d.get("binder_sequence", ""))
+        _blen_total = _n_tag_len + _core_blen + _c_tag_len
+        plddt_vals = None
         plddt_npz = sorted(design_dir.glob("plddt_*.npz"))
         if not plddt_npz:
             plddt_npz = sorted(design_dir.glob("boltz_results_*/plddt_*.npz"))
@@ -1107,16 +1072,12 @@ def load_existing_boltz(designs, val_dir, site_row_indices=None,
             try:
                 arr = np.load(plddt_npz[0])
                 plddt_vals = arr[list(arr.keys())[0]]
-                # Binder is typically the last chain tokens
                 target_len = d.get("_target_len", 0)
-                if target_len > 0 and len(plddt_vals) > target_len:
-                    # Cap at the binder end (see generate_binders): an open-ended
-                    # slice averages in holo-ligand tokens and dilutes the term
-                    # that carries w_plddt.
-                    _blen_p = len(n_tag) + len(d.get("binder_sequence", "")) + len(c_tag)
-                    _bend_p = target_len + _blen_p
-                    _seg = (plddt_vals[target_len:_bend_p]
-                            if _bend_p <= len(plddt_vals) else plddt_vals[target_len:])
+                _b_start = target_len + _n_tag_len
+                _b_end = _b_start + _core_blen if _core_blen > 0 else target_len + _blen_total
+                if target_len > 0 and len(plddt_vals) > _b_start:
+                    _seg = (plddt_vals[_b_start:_b_end]
+                            if _b_end <= len(plddt_vals) else plddt_vals[_b_start:])
                     d["boltz_binder_plddt"] = (float(np.mean(_seg)) * 100
                                                if len(_seg) else float("nan"))
                 else:
@@ -1124,7 +1085,7 @@ def load_existing_boltz(designs, val_dir, site_row_indices=None,
             except Exception:
                 pass
 
-        # PAE from NPZ
+        # PAE from NPZ + free SOTA ipSAE_min / LIS / actifpTM / pDockQ2
         pae_npz = sorted(design_dir.glob("pae_*.npz"))
         if not pae_npz:
             pae_npz = sorted(design_dir.glob("boltz_results_*/pae_*.npz"))
@@ -1136,33 +1097,32 @@ def load_existing_boltz(designs, val_dir, site_row_indices=None,
                 arr = np.load(pae_npz[0])
                 pae = arr[list(arr.keys())[0]]
                 target_len = d.get("_target_len", 0)
-                # Terminal tags are PART of the chain Boltz folded, so they occupy
-                # PAE/PDE columns. Slicing on the untagged length read the wrong
-                # sub-block — shifted by len(n_tag), short by len(c_tag) — so a
-                # rerank produced different interface PAE (and a different
-                # site-PAE score penalty) from the very prediction it was reading.
-                # generate_binders.py has always included the tags here.
-                binder_len = len(n_tag) + len(d.get("binder_sequence", "")) + len(c_tag)
-                if target_len > 0 and pae.shape[0] >= target_len + binder_len:
-                    interface_block = pae[:target_len, target_len:target_len + binder_len]
-                    d["boltz_min_interface_pae"] = float(np.min(interface_block))
-                    d["boltz_mean_interface_pae"] = float(np.mean(interface_block))
+                _b_start = target_len + _n_tag_len
+                _b_end = _b_start + _core_blen if _core_blen > 0 else target_len + _blen_total
+                if target_len > 0 and pae.shape[0] >= _b_end:
+                    interface_block = pae[:target_len, _b_start:_b_end]
+                    if interface_block.size:
+                        d["boltz_min_interface_pae"] = float(np.min(interface_block))
+                        d["boltz_mean_interface_pae"] = float(np.mean(interface_block))
 
-                    # Site-specific PAE
                     if site_row_indices:
                         valid_rows = [r for r in site_row_indices if r < target_len]
                         if valid_rows:
-                            site_block = pae[valid_rows][:, target_len:target_len + binder_len]
-                            d["boltz_site_min_pae"] = float(np.min(site_block))
-                            d["boltz_site_mean_pae"] = float(np.mean(site_block))
+                            site_block = pae[valid_rows][:, _b_start:_b_end]
+                            if site_block.size:
+                                d["boltz_site_min_pae"] = float(np.min(site_block))
+                                d["boltz_site_mean_pae"] = float(np.mean(site_block))
+
+                    d.update(_compute_pae_sota(
+                        pae, plddt_vals, target_len, _blen_total,
+                        mean_interface_pae=d.get("boltz_mean_interface_pae"),
+                        interface_plddt=d.get("boltz_iplddt"),
+                        n_tag=_n_tag_len, c_tag=_c_tag_len,
+                    ))
             except Exception:
                 pass
 
         # PDE from NPZ
-        # Batch mode writes pde_*.npz DIRECTLY into the design dir (that is what
-        # generate_binders.py reads). Only the two nested sequential-mode layouts
-        # were globbed here, so every rerank of a batch run silently lost
-        # interface PDE.
         pde_npz = sorted(design_dir.glob("pde_*.npz"))
         if not pde_npz:
             pde_npz = sorted(design_dir.glob("boltz_results_*/pde_*.npz"))
@@ -1174,26 +1134,15 @@ def load_existing_boltz(designs, val_dir, site_row_indices=None,
                 arr = np.load(pde_npz[0])
                 pde = arr[list(arr.keys())[0]]
                 target_len = d.get("_target_len", 0)
-                # Terminal tags are PART of the chain Boltz folded, so they occupy
-                # PAE/PDE columns. Slicing on the untagged length read the wrong
-                # sub-block — shifted by len(n_tag), short by len(c_tag) — so a
-                # rerank produced different interface PAE (and a different
-                # site-PAE score penalty) from the very prediction it was reading.
-                # generate_binders.py has always included the tags here.
-                binder_len = len(n_tag) + len(d.get("binder_sequence", "")) + len(c_tag)
-                if target_len > 0 and pde.shape[0] >= target_len + binder_len:
-                    interface_block = pde[:target_len, target_len:target_len + binder_len]
-                    d["boltz_min_interface_pde"] = float(np.min(interface_block))
-                    d["boltz_mean_interface_pde"] = float(np.mean(interface_block))
+                _b_start = target_len + _n_tag_len
+                _b_end = _b_start + _core_blen if _core_blen > 0 else target_len + _blen_total
+                if target_len > 0 and pde.shape[0] >= _b_end:
+                    interface_block = pde[:target_len, _b_start:_b_end]
+                    if interface_block.size:
+                        d["boltz_min_interface_pde"] = float(np.min(interface_block))
+                        d["boltz_mean_interface_pde"] = float(np.mean(interface_block))
             except Exception:
                 pass
-
-        # Complex CIF
-        cifs = sorted(design_dir.glob("boltz_results_*/predictions/*model*.cif"))
-        if not cifs:
-            cifs = sorted(design_dir.glob("boltz_results_*/predictions/*/*model*.cif"))
-        if cifs:
-            d["complex_cif"] = str(cifs[0])
 
         loaded += 1
 
@@ -1433,7 +1382,6 @@ def main():
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    raw_target_path = target_path
     clean_target = out_dir / f"{target_path.stem}_clean.pdb"
     sanitize_target_pdb(target_path, clean_target)
     target_path = clean_target
@@ -1683,19 +1631,23 @@ def main():
                                            n_tag=args.n_tag, c_tag=args.c_tag,
                                            target_seq=(tchain or {}).get("sequence"),
                                            site_resnums=site_resnums,
-                                           holo_ligands=_holo)
+                                           holo_ligands=_holo,
+                                           force_site=args.force_site,
+                                           site_max_distance=args.site_max_distance)
             n_rosetta += load_existing_rosetta(all_designs, rd_val,
                                                restrict_to_source=_restrict)
 
-    # Load from out_dir/validation (own cache — used for both modes)
-    if val_dir.exists():
+    # Load from out_dir/validation (own cache — skip duplicate load when running in-place)
+    if val_dir.exists() and (args.reprediction or out_dir not in results_dirs):
         n_esm += load_existing_esmfold(all_designs, val_dir)
         n_boltz += load_existing_boltz(all_designs, val_dir,
                                        site_row_indices=site_row_indices,
                                        n_tag=args.n_tag, c_tag=args.c_tag,
                                        target_seq=(tchain or {}).get("sequence"),
                                        site_resnums=site_resnums,
-                                       holo_ligands=_holo)
+                                       holo_ligands=_holo,
+                                       force_site=args.force_site,
+                                       site_max_distance=args.site_max_distance)
         n_rosetta += load_existing_rosetta(all_designs, val_dir)
 
     if n_esm or n_boltz or n_rosetta:
@@ -1831,11 +1783,12 @@ def main():
             for d in all_designs:
                 for k in rosetta_keys:
                     d.pop(k, None)
-            # Also delete cached scores.json so Rosetta re-runs from scratch
-            scores_json = val_dir / "rosetta" / "scores.json"
-            if scores_json.exists():
-                scores_json.unlink()
-                log(f"  Cleared cached Rosetta scores for re-computation")
+            # Delete both scores.json and results.json so Rosetta genuinely re-runs
+            for _rcache in ("scores.json", "results.json"):
+                _rp = val_dir / "rosetta" / _rcache
+                if _rp.exists():
+                    _rp.unlink()
+                    log(f"  Cleared cached Rosetta {_rcache} for re-computation")
 
         need_rosetta = [d for d in all_designs
                         if (d.get("complex_cif") or d.get("binder_pdb")) and "rosetta_dG" not in d]
@@ -2038,32 +1991,30 @@ def main():
 
     # Site centroid distance filter
     if args.max_site_centroid_dist is not None:
-        centroid_key = f"site_centroid_dist_{args.centroid_atoms}"
-        before = sum(1 for d in all_ranked if d.get("rank") is not None)
-        for d in all_ranked:
-            if d.get("rank") is None:
-                continue
-            cd = d.get(centroid_key, float("nan"))
-            if cd == cd and cd > args.max_site_centroid_dist:
-                d["combined_score"] = float("nan")
-                d["rank"] = None
-        ranked = [d for d in all_ranked if d.get("rank") is not None]
-        ranked.sort(key=lambda x: x["combined_score"], reverse=True)
-        for i, d in enumerate(ranked):
-            d["rank"] = i + 1
-        after = len(ranked)
-        if before - after > 0:
-            log(f"  Centroid distance filter ({args.centroid_atoms}): removed {before - after} designs "
-                f"with {centroid_key} > {args.max_site_centroid_dist:.1f} Å")
+        apply_post_rank_filter(
+            all_ranked, f"site_centroid_dist_{args.centroid_atoms}",
+            args.max_site_centroid_dist, higher_is_better=False,
+            label=f"Centroid distance filter ({args.centroid_atoms})",
+            fmt="{:.1f} Å")
 
     # Surface normal filter (cos angle)
     if getattr(args, "min_site_cos", None) is not None:
-        # Was a hand-rolled copy that printed nothing when it removed
-        # zero designs and never reported how many had no measurement.
         apply_post_rank_filter(
             all_ranked, "site_cos_angle",
             args.min_site_cos, higher_is_better=True,
             label="Surface-normal filter (site cos)", fmt="{:.2f}")
+
+    # Keep ranked rows first and unranked rows at the bottom after all filters
+    _rk = [d for d in all_ranked if d.get("rank") is not None]
+    _un = [d for d in all_ranked if d.get("rank") is None]
+    _rk.sort(key=lambda x: x["combined_score"], reverse=True)
+    for _i, _d in enumerate(_rk):
+        _d["rank"] = _i + 1
+    all_ranked[:] = _rk + _un
+
+    # Multi-axis judgement evaluation (CPU, milliseconds)
+    _j_profile = "beta_sheet_binder" if args.ss_bias == "beta" else "minibinder_default"
+    _evaluate_campaign(all_ranked, profile=_j_profile)
 
     write_rankings_csv(all_ranked, out_dir / "rankings.csv")
 
@@ -2091,7 +2042,12 @@ def main():
             all_ranked, out_dir, target_path,
             target_residues=tchain.get("residues"),
             plip_top=args.plip_top,
-            dry_run=args.dry_run)
+            dry_run=args.dry_run,
+            site_resnums=site_resnums)
+        # Re-evaluate judgement and persist populated plip_* columns into rankings.csv
+        if not args.dry_run:
+            _evaluate_campaign(all_ranked, profile=_j_profile)
+            write_rankings_csv(all_ranked, out_dir / "rankings.csv")
 
     # ── Summary ────────────────────────────────────────────────────────────
     log(f"\n{'=' * 62}")
@@ -2110,10 +2066,14 @@ def main():
         for d in validated[:5]:
             min_pae = d.get("boltz_min_interface_pae", float("nan"))
             pae_str = f"{min_pae:.2f}" if min_pae == min_pae else "N/A"
+            _iptm = d.get("_resolved_iptm", d.get("boltz_iptm", float("nan")))
+            iptm_str = f"{_iptm:.3f}" if _iptm == _iptm else "N/A"
+            _ipsae = d.get("boltz_ipsae_min", float("nan"))
+            ipsae_str = f"{_ipsae:.3f}" if _ipsae == _ipsae else "N/A"
             log(f"  rank {d['rank']:3d}  {d['design_id']:<22s}  "
                 f"score={d['combined_score']:.3f}  "
-                f"iPTM={d.get('boltz_iptm', 0):.3f}  "
-                f"monomer_pLDDT={d.get('esmfold_plddt', 0):.1f}  "
+                f"iPTM={iptm_str}  "
+                f"ipSAE={ipsae_str}  "
                 f"minPAE={pae_str}")
 
     # Per-tool K+E composition summary (total + interface)

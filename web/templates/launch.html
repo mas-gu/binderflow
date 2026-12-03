@@ -756,8 +756,8 @@
             const checkedLibs = [...document.querySelectorAll('.lib-checkbox:checked')].map(cb => cb.value);
             formData.append('library', checkedLibs.join(','));
             formData.append('no_vina', document.getElementById('no_vina_cb')?.checked ? '1' : '');
-            formData.append('score_weights', form.querySelector('[name="mol_score_weights"]')?.value || '0.5,0.3,0.2');
-            formData.append('pocket_dist', form.querySelector('[name="pocket_dist"]')?.value || '8.0');
+            formData.append('score_weights', form.querySelector('[name="mol_score_weights"]')?.value || '0.40,0.35,0.15,0.10');
+            formData.append('pocket_dist', form.querySelector('[name="pocket_dist"]')?.value || '10.0');
             formData.append('max_atoms', form.querySelector('[name="max_atoms"]')?.value || '35');
             formData.append('top_n', form.querySelector('[name="mol_top_n"]')?.value || '50');
         } else {
@@ -825,14 +825,14 @@
             if (libs) parts.push('--library ' + libs);
 
             parts.push('--mode ' + (form.querySelector('input[name="mol_mode"]:checked')?.value || 'test'));
-            parts.push('--device cuda:' + form.gpu_id.value);
-            parts.push('--pocket_dist ' + (form.querySelector('[name="pocket_dist"]')?.value || '8.0'));
+            parts.push('--device cuda:0');
+            parts.push('--pocket_dist ' + (form.querySelector('[name="pocket_dist"]')?.value || '10.0'));
 
             const maxAtoms = form.querySelector('[name="max_atoms"]')?.value;
             if (maxAtoms && maxAtoms !== '35') parts.push('--max_atoms ' + maxAtoms);
 
             const molWeights = form.querySelector('[name="mol_score_weights"]')?.value;
-            if (molWeights && molWeights !== '0.5,0.3,0.2') parts.push('--score_weights ' + molWeights);
+            if (molWeights && molWeights !== '0.40,0.35,0.15,0.10') parts.push('--score_weights ' + molWeights);
 
             if (document.getElementById('no_vina_cb')?.checked) parts.push('--no_vina');
 
@@ -850,7 +850,7 @@
             document.querySelectorAll('input[name^="tool_"]:checked').forEach(cb => tools.push(cb.value));
             parts.push('--tools ' + tools.join(','));
             parts.push('--mode ' + form.querySelector('input[name="mode"]:checked').value);
-            parts.push('--device cuda:' + form.gpu_id.value);
+            parts.push('--device cuda:0');
             parts.push('--score_weights ' + form.score_weights.value);
             parts.push('--ss_bias ' + form.querySelector('input[name="ss_bias"]:checked').value);
 

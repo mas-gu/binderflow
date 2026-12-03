@@ -23,30 +23,23 @@ JSON output).
 """
 
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import generate_binders as _gb
 from generate_binders import log, run_cmd, get_chain_info
 from config_loader import cfg
 
 
-METAL_ATOMS = {"Li", "Na", "K", "Rb", "Cs", "Be", "Mg", "Ca", "Sr", "Ba",
-               "Al", "Ga", "In", "Sn", "Pb", "Fe", "Cu", "Zn", "Mn", "Co",
-               "Ni", "Cr", "Mo", "W", "Ag", "Au", "Hg", "Cd", "Pt", "Pd"}
-
-
-def extract_target_sequence(pdb_path, chain_id):
-    """Return the amino-acid sequence of chain `chain_id` in `pdb_path`."""
-    info = get_chain_info(str(pdb_path))
-    if chain_id not in info:
-        raise ValueError(f"Chain {chain_id} not found in {pdb_path} "
-                         f"(available: {sorted(info)})")
-    return info[chain_id]["sequence"]
+METAL_ATOMS = {
+    "Li", "Na", "K", "Rb", "Cs", "Be", "Mg", "Ca", "Sr", "Ba",
+    "Al", "Ga", "In", "Sn", "Pb", "Fe", "Cu", "Zn", "Mn", "Co",
+    "Ni", "Cr", "Mo", "W", "Ag", "Au", "Hg", "Cd", "Pt", "Pd",
+    "Ti", "V", "Zr", "Nb", "Ru", "Rh", "Re", "Os", "Ir", "Bi",
+    "As", "Se", "Te", "Sb", "Ge", "Sc", "Y", "La", "Gd", "Eu",
+}
 
 
 def extract_target_sequences(pdb_path, chain_ids):
@@ -197,16 +190,9 @@ def precompute_target_msa(target_seq, affinity_dir, chain_tag=None):
 
 
 def build_affinity_yaml(design_id, target_chains, smiles, yaml_path):
-    """Write one Boltz-2 YAML requesting affinity for ligand L.
-
-    Parameters
-    ----------
-    target_chains : dict[str, dict]
-        Mapping of chain_id -> {"sequence": str, "msa": Path or None}.
-        For single-chain targets pass ``{"A": {"sequence": ..., "msa": ...}}``.
-        For multi-chain targets pass one entry per chain — each gets its
-        own ``protein:`` block with the matching id.
-    """
+    """Write one Boltz-2 YAML requesting affinity for a collision-free ligand chain ID."""
+    used = {str(c) for c in target_chains.keys()}
+    lig_id = next((ch for ch in "LXYZQWVUTSRPONMKJIHGFEDCBA" if ch not in used), "LIG")
     lines = ["version: 1", "sequences:"]
     for chain_id, info in target_chains.items():
         lines.append("  - protein:")
@@ -215,11 +201,11 @@ def build_affinity_yaml(design_id, target_chains, smiles, yaml_path):
         if info.get("msa"):
             lines.append(f"      msa: {info['msa']}")
     lines.append("  - ligand:")
-    lines.append("      id: L")
+    lines.append(f"      id: {lig_id}")
     lines.append(f"      smiles: '{smiles}'")
     lines.append("properties:")
     lines.append("  - affinity:")
-    lines.append("      binder: L")
+    lines.append(f"      binder: {lig_id}")
     Path(yaml_path).write_text("\n".join(lines) + "\n")
 
 
@@ -302,10 +288,21 @@ def run_boltz_affinity_batch(molecules, target_pdb, out_dir,
     batch_dir.mkdir(parents=True, exist_ok=True)
     results_root = affinity_dir / "boltz_results_batch" / "predictions"
 
+    # Clean stale YAMLs from prior runs in this out_dir so Boltz doesn't re-run old ligands
+    for old_yaml in batch_dir.glob("*.yaml"):
+        old_yaml.unlink(missing_ok=True)
+
     # ── Pick top-N molecules (by current combined_score) ──────────────────
-    # Caller is expected to have run initial rank_molecules() already.
-    ranked = sorted(molecules, key=lambda m: m.get("combined_score", 0.0),
-                    reverse=True)
+    ranked = sorted(
+        molecules,
+        key=lambda m: (
+            m.get("combined_score", -1.0)
+            if isinstance(m.get("combined_score"), (int, float))
+            and m.get("combined_score") == m.get("combined_score")
+            else -1.0
+        ),
+        reverse=True,
+    )
     candidates = ranked[:top_n]
 
     # ── Resolve target chains ─────────────────────────────────────────────
@@ -376,6 +373,8 @@ def run_boltz_affinity_batch(molecules, target_pdb, out_dir,
 
     if not needs_prediction:
         _fill_nan_for_unranked(molecules, candidates)
+        _write_affinity_summary(molecules, affinity_dir / "affinity_summary.csv")
+        _cleanup_internal_keys(molecules)
         return molecules
 
     # ── Detect free GPUs when boltz_devices > 1 ──────────────────────────

@@ -52,7 +52,6 @@
     <!-- Toast notifications container -->
     <div id="toast-container"></div>
 
-    <script src="/static/app.js"></script>
     <script>
     // Toast notification system
     function showToast(message, type = 'info') {
@@ -63,27 +62,6 @@
         toast.textContent = message;
         container.appendChild(toast);
         setTimeout(() => toast.remove(), 5000);
-    }
-
-    // AG Grid score gradient cell renderer
-    function scoreCellRenderer(params) {
-        if (params.value == null || isNaN(params.value)) return '--';
-        const col = params.colDef.field;
-        const v = parseFloat(params.value);
-        let cls = '';
-        // Higher is better
-        if (['combined_score', 'qed', 'pocket_fit'].includes(col)) {
-            cls = v >= 0.7 ? 'cell-good' : v >= 0.4 ? 'cell-medium' : 'cell-bad';
-        }
-        // Lower is better
-        else if (['sa_score'].includes(col)) {
-            cls = v <= 3 ? 'cell-good' : v <= 5 ? 'cell-medium' : 'cell-bad';
-        }
-        // More negative is better
-        else if (['vina_score'].includes(col)) {
-            cls = v <= -8 ? 'cell-good' : v <= -4 ? 'cell-medium' : 'cell-bad';
-        }
-        return `<span class="${cls}">${typeof v === 'number' ? v.toFixed(3) : v}</span>`;
     }
     </script>
     {% block scripts %}{% endblock %}

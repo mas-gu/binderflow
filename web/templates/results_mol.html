@@ -295,7 +295,7 @@ function applyFilters() {
         return true;
     });
     updateActiveTab();
-    ['rankings', 'scatter', 'tools'].forEach(t => {
+    ['rankings', 'scatter', 'radar', 'tools'].forEach(t => {
         if (t !== activeTab) dirtyTabs.add(t);
     });
     updateFilterStatus();
@@ -351,13 +351,20 @@ function initFilterPanel() {
     document.getElementById('filter-reset')?.addEventListener('click', resetFilters);
 }
 
+function _molNumInput(id, fallback) {
+    const el = document.getElementById(id);
+    if (!el) return fallback;
+    const v = parseFloat(el.value);
+    return Number.isFinite(v) ? v : fallback;
+}
+
 function readFiltersAndApply() {
-    filterState.min_combined = parseFloat(document.getElementById('f-min-combined')?.value) || -10;
-    filterState.min_qed = parseFloat(document.getElementById('f-min-qed')?.value) || 0;
-    filterState.max_sa = parseFloat(document.getElementById('f-max-sa')?.value) || 10;
-    filterState.min_vina = parseFloat(document.getElementById('f-min-vina')?.value) || -20;
-    filterState.max_vina = parseFloat(document.getElementById('f-max-vina')?.value) || 10;
-    filterState.max_mw = parseFloat(document.getElementById('f-max-mw')?.value) || 1000;
+    filterState.min_combined = _molNumInput('f-min-combined', -10);
+    filterState.min_qed = _molNumInput('f-min-qed', 0);
+    filterState.max_sa = _molNumInput('f-max-sa', 10);
+    filterState.min_vina = _molNumInput('f-min-vina', -20);
+    filterState.max_vina = _molNumInput('f-max-vina', 10);
+    filterState.max_mw = _molNumInput('f-max-mw', 1000);
     filterState.active_tools = [...document.querySelectorAll('.tool-cb:checked')].map(cb => cb.dataset.tool);
     applyFilters();
 }
@@ -708,8 +715,8 @@ const PHYSCHEM_PROPS = [
 
 // Medicinal chemistry table (right column)
 const MEDCHEM_PROPS = [
-    { key: 'lipinski_pass', label: 'Lipinski rule', fmt: v => v === true ? 'Pass' : v === false ? 'Fail' : (v == null ? '--' : (v == 0 || v === 'True' ? 'Pass' : 'Fail')),
-      colorFn: v => (v === true || v == 0 || v === 'True') ? 'text-emerald-400' : 'text-red-400' },
+    { key: 'lipinski_pass', label: 'Lipinski rule', fmt: v => v === true ? 'Pass' : v === false ? 'Fail' : (v == null ? '--' : (v === 1 || v === 'True' || v === 'true' ? 'Pass' : 'Fail')),
+      colorFn: v => (v === true || v === 1 || v === 'True' || v === 'true') ? 'text-emerald-400' : 'text-red-400' },
     { key: 'veber_pass', label: 'Veber rule', fmt: v => v === true ? 'Pass' : v === false ? 'Fail' : (v == null ? '--' : (v === 'True' ? 'Pass' : 'Fail')),
       colorFn: v => (v === true || v === 'True') ? 'text-emerald-400' : 'text-red-400' },
     { key: 'lipinski_violations', label: 'Lipinski violations' },

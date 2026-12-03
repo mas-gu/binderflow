@@ -1,60 +1,31 @@
-"""Web app configuration — paths, constants, reuse from binder_browser."""
+"""Web app configuration — paths, constants, unified from proteaflow.judgement.registry."""
 
 import os
 import sys
-import types
 from pathlib import Path
 
-# Stub PyQt6 so binder_browser.config imports cleanly
-_qt_stub = types.ModuleType("PyQt6")
-_qt_core = types.ModuleType("PyQt6.QtCore")
-_qt_core.QSettings = lambda *a, **k: None
-sys.modules.setdefault("PyQt6", _qt_stub)
-sys.modules.setdefault("PyQt6.QtCore", _qt_core)
+# Add repo root to sys.path regardless of checkout directory name
+REPO_DIR = Path(__file__).resolve().parents[1]
+if str(REPO_DIR) not in sys.path:
+    sys.path.insert(0, str(REPO_DIR))
 
-# Import the sibling modules WITHOUT depending on what this directory is called.
-# These used to be absolute `binders_pipeline_env.*` imports, which require both
-# that the repo directory is named exactly `binders_pipeline_env` AND that its
-# parent is on sys.path. `git clone .../binderflow.git` produces `binderflow/`,
-# and there is no setup.py/pyproject.toml to install it — so a fresh clone could
-# not import the web app at all. Prefer the historical path (unchanged behaviour
-# on an existing checkout), then fall back to importing by location.
-def _add_pkg_dir_to_path():
-    pkg_dir = Path(__file__).resolve().parents[1]   # the repo dir, whatever its name
-    if str(pkg_dir) not in sys.path:
-        sys.path.insert(0, str(pkg_dir))
-
-try:
-    from binders_pipeline_env.binder_browser.config import (
-        TOOL_COLORS,
-        TOOL_PREFIXES,
-        DEFAULT_COLUMNS,
-        SCORE_COLUMNS_HIGHER_BETTER,
-        SCORE_COLUMNS_LOWER_BETTER,
-        SCATTER_PRESETS,
-    )
-except ImportError:
-    _add_pkg_dir_to_path()
-    from binder_browser.config import (
-        TOOL_COLORS,
-        TOOL_PREFIXES,
-        DEFAULT_COLUMNS,
-        SCORE_COLUMNS_HIGHER_BETTER,
-        SCORE_COLUMNS_LOWER_BETTER,
-        SCATTER_PRESETS,
-    )
+from proteaflow.judgement.registry import (
+    DEFAULT_COLUMNS,
+    MOLECULE_TOOL_COLORS,
+    SCATTER_PRESETS,
+    SCORE_COLUMNS_HIGHER_BETTER,
+    SCORE_COLUMNS_LOWER_BETTER,
+    TOOL_COLORS,
+    TOOL_PREFIXES,
+)
 
 # ---------- paths ----------
-PROJECT_ROOT = Path(__file__).resolve().parents[2]  # protein_folding/
+PROJECT_ROOT = REPO_DIR.parent
 WEB_DIR = Path(__file__).resolve().parent
 TEMPLATES_DIR = WEB_DIR / "templates"
 STATIC_DIR = WEB_DIR / "static"
 import socket as _socket
-try:
-    from binders_pipeline_env.config_loader import cfg as _cfg
-except ImportError:
-    _add_pkg_dir_to_path()
-    from config_loader import cfg as _cfg
+from config_loader import cfg as _cfg
 
 _HOST = _socket.gethostname().split(".")[0]
 _SHARED_DIR = Path(_cfg.shared_data_dir)
@@ -70,8 +41,9 @@ DB_PATH = _SHARED_DIR / f"proteaflow_{_HOST}.db"
 SHARED_JSON = _SHARED_DIR / "shared.json"
 HOSTNAME = _HOST
 
-PIPELINE_SCRIPT = PROJECT_ROOT / "binders_pipeline_env" / "generate_binders.py"
-RERANK_SCRIPT = PROJECT_ROOT / "binders_pipeline_env" / "rerank_binders.py"
+PIPELINE_SCRIPT = REPO_DIR / "generate_binders.py"
+RERANK_SCRIPT = REPO_DIR / "rerank_binders.py"
+JUDGE_SCRIPT = REPO_DIR / "judge_binders.py"
 OUTPUTS_BASE = Path(_cfg.outputs_dir)
 
 CONDA_ENV = os.environ.get("CONDA_PREFIX", _cfg.conda_env("boltz"))
@@ -102,7 +74,7 @@ TOOL_DESCRIPTIONS = {
 }
 
 # ── Molecule design constants ────────────────────────────────────────────────
-MOLECULE_SCRIPT = PROJECT_ROOT / "binders_pipeline_env" / "generate_molecules.py"
+MOLECULE_SCRIPT = REPO_DIR / "generate_molecules.py"
 # Resolved from config.yaml (web.outputs_mol_dir), never hardcoded — falls back
 # to a sibling of outputs_dir so a missing key can't reintroduce a dead mount.
 MOLECULE_OUTPUTS_BASE = Path(
@@ -110,12 +82,6 @@ MOLECULE_OUTPUTS_BASE = Path(
 )
 
 MOLECULE_TOOLS = ["pocketflow", "molcraft", "pocketxmol"]
-MOLECULE_TOOL_COLORS = {
-    "pocketflow": "#E53935",
-    "molcraft":   "#7C3AED",
-    "pocketxmol": "#0EA5E9",
-    "library":    "#FF9800",
-}
 MOLECULE_TOOL_DESCRIPTIONS = {
     "pocketflow": "Autoregressive flow-based 3D generation",
     "molcraft":   "Bayesian flow network, ICML 2024 (fast, high validity)",
@@ -128,7 +94,7 @@ MOLECULE_MODE_ESTIMATES = {
 }
 MOLECULE_DEFAULT_TOOLS = ["pocketflow", "molcraft", "pocketxmol"]
 MOLECULE_SCORE_WEIGHTS = "0.40,0.35,0.15,0.10"  # Vina, QED, SA, PocketFit
-RERANK_MOLECULE_SCRIPT = PROJECT_ROOT / "binders_pipeline_env" / "rerank_molecules.py"
+RERANK_MOLECULE_SCRIPT = REPO_DIR / "rerank_molecules.py"
 
 # Available compound libraries — paths resolved from config.yaml (libraries_dir)
 # Fallback matters: web() returns "" when the key is absent, and

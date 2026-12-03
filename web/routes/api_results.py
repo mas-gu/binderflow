@@ -1,23 +1,26 @@
 """Results API — rankings, dashboard, structure files."""
 
+import csv
+import io
 import math
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 from .. import database
-try:
-    from binders_pipeline_env.binder_browser.data.loader import load_rankings
-except ImportError:  # repo cloned under a different directory name
-    import sys as _sys
-    from pathlib import Path as _Path
-    _pkg = _Path(__file__).resolve().parents[2]
-    if str(_pkg) not in _sys.path:
-        _sys.path.insert(0, str(_pkg))
-    from binder_browser.data.loader import load_rankings
+from ..config import MOLECULE_OUTPUTS_BASE, OUTPUTS_BASE
+from proteaflow.judgement.axes import evaluate_campaign, select_qd_plate
+from proteaflow.judgement.loader import load_rankings
+from proteaflow.judgement.registry import TASK_PROFILES, export_ui_schema
 
 router = APIRouter(prefix="/api/results", tags=["results"])
+
+
+@router.get("/schema")
+async def get_ui_schema():
+    """Single source of truth for metric metadata, axes, tool colors, and task profiles."""
+    return export_ui_schema()
 
 
 def _compute_contacts(pocket_pdb: str, ligand_sdf: str,
@@ -53,7 +56,6 @@ def _compute_contacts(pocket_pdb: str, ligand_sdf: str,
     # Donor/acceptor atom definitions
     hbond_donors = {'N', 'O', 'S'}  # atoms that can donate H-bonds
     hbond_acceptors = {'N', 'O', 'S', 'F'}  # atoms that can accept H-bonds
-    hydrophobic_atoms = {'C'}  # simplified
     charged_pos = {'NZ', 'NH1', 'NH2', 'ND1', 'NE2'}  # Lys, Arg, His
     charged_neg = {'OD1', 'OD2', 'OE1', 'OE2'}  # Asp, Glu
     aromatic_res = {'PHE', 'TYR', 'TRP', 'HIS'}
@@ -160,22 +162,138 @@ def _compute_contacts(pocket_pdb: str, ligand_sdf: str,
     return contacts
 
 
+def _json_safe(obj):
+    """Recursively convert NaN/Inf/pd.NA/numpy scalars to RFC-8259 JSON-safe Python values."""
+    if obj is None:
+        return None
+    if isinstance(obj, bool):
+        return obj
+    if isinstance(obj, float):
+        return None if (math.isnan(obj) or math.isinf(obj)) else obj
+    if isinstance(obj, (int, str)):
+        return obj
+    # Handle pandas.NA / numpy scalars without requiring top-level imports
+    tname = type(obj).__name__
+    if tname in ("NAType", "NaTType"):
+        return None
+    if hasattr(obj, "item") and callable(obj.item):
+        try:
+            return _json_safe(obj.item())
+        except Exception:
+            pass
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
+
+
 def _parse_rankings(csv_path: Path) -> list[dict]:
-    """Load rankings CSV via binder_browser loader (adds pDockQ, tier, tool)."""
+    """Load rankings CSV via proteaflow.judgement.loader (adds pDockQ, tier, tool)."""
     df = load_rankings(csv_path)
-    # Convert to list of dicts with JSON-safe types (NaN → None)
+    # Convert to list of dicts with JSON-safe native Python types (NaN/pd.NA → None)
     rows = []
     for _, row in df.iterrows():
         clean = {}
         for k, v in row.items():
-            if v is None or (isinstance(v, float) and math.isnan(v)):
-                clean[k] = None
-            elif isinstance(v, float) and v == int(v) and k in ("rank", "binder_length", "site_n_contacted", "site_n_total"):
-                clean[k] = int(v)
+            val = _json_safe(v)
+            if isinstance(val, float) and val == int(val) and k in ("rank", "tier", "binder_length", "site_n_contacted", "site_n_total"):
+                clean[k] = int(val)
             else:
-                clean[k] = v
+                clean[k] = val
         rows.append(clean)
     return rows
+
+
+@router.get("/{job_id}/scorecard")
+async def get_scorecard(job_id: str, profile: str = "minibinder_default", plate_size: int = 48):
+    """Compute live multi-axis judgement scorecard, Pareto fronts & QD plate selection."""
+    if profile not in TASK_PROFILES:
+        raise HTTPException(400, f"Unknown profile {profile!r}; valid: {sorted(TASK_PROFILES)}")
+    job = await database.get_job_any_machine(job_id)
+    if not job:
+        raise HTTPException(404, "Job not found")
+    csv_path = Path(job["out_dir"]) / "rankings.csv"
+    if not csv_path.exists():
+        raise HTTPException(404, "Rankings not ready yet")
+    rows = _parse_rankings(csv_path)
+    scorecards = evaluate_campaign(rows, profile=profile)
+    plate = select_qd_plate(rows, n_select=max(1, min(plate_size, 384))) if plate_size > 0 else []
+    summary = {
+        v: sum(1 for r in rows if r.get("judgement_verdict") == v)
+        for v in ("PASS", "WARN", "INCOMPLETE", "FAIL")
+    }
+    return _json_safe({
+        "profile": profile,
+        "n_designs": len(rows),
+        "summary": summary,
+        "scorecards": scorecards,
+        "plate_ids": [p.get("design_id") for p in plate],
+    })
+
+
+@router.get("/{job_id}/plate.csv")
+async def export_plate_csv(job_id: str, profile: str = "minibinder_default", plate_size: int = 48):
+    """Export the Quality-Diversity selected experimental plate as CSV."""
+    if profile not in TASK_PROFILES:
+        raise HTTPException(400, f"Unknown profile {profile!r}; valid: {sorted(TASK_PROFILES)}")
+    job = await database.get_job_any_machine(job_id)
+    if not job:
+        raise HTTPException(404, "Job not found")
+    csv_path = Path(job["out_dir"]) / "rankings.csv"
+    if not csv_path.exists():
+        raise HTTPException(404, "Rankings not ready yet")
+    rows = _parse_rankings(csv_path)
+    evaluate_campaign(rows, profile=profile)
+    plate = select_qd_plate(rows, n_select=max(1, min(plate_size, 384)))
+    buf = io.StringIO()
+    cols = [
+        "plate_well", "design_id", "tool", "judgement_verdict", "judgement_score",
+        "pareto_front", "boltz_ipsae_min", "boltz_iptm", "site_interface_fraction",
+        "rosetta_dG", "rosetta_sc", "rosetta_sap", "liability_score", "binder_sequence",
+    ]
+    w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
+    w.writeheader()
+    for idx, p in enumerate(plate, 1):
+        row = {c: p.get(c, "") for c in cols}
+        row["plate_well"] = idx
+        w.writerow(row)
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="plate_{job_id}_{profile}.csv"'},
+    )
+
+
+@router.get("/{job_id}/plate.fasta")
+async def export_plate_fasta(job_id: str, profile: str = "minibinder_default", plate_size: int = 48):
+    """Export the Quality-Diversity selected experimental plate sequences as FASTA."""
+    if profile not in TASK_PROFILES:
+        raise HTTPException(400, f"Unknown profile {profile!r}; valid: {sorted(TASK_PROFILES)}")
+    job = await database.get_job_any_machine(job_id)
+    if not job:
+        raise HTTPException(404, "Job not found")
+    csv_path = Path(job["out_dir"]) / "rankings.csv"
+    if not csv_path.exists():
+        raise HTTPException(404, "Rankings not ready yet")
+    rows = _parse_rankings(csv_path)
+    evaluate_campaign(rows, profile=profile)
+    plate = select_qd_plate(rows, n_select=max(1, min(plate_size, 384)))
+    lines = []
+    for idx, p in enumerate(plate, 1):
+        seq = (p.get("binder_sequence") or "").strip()
+        if not seq:
+            continue
+        did = p.get("design_id", f"well_{idx:02d}")
+        tool = p.get("tool", "unknown")
+        js = p.get("judgement_score")
+        js_s = f"{js:.3f}" if isinstance(js, (int, float)) else "NA"
+        lines.append(f">{did} well={idx:02d} tool={tool} judge={js_s} verdict={p.get('judgement_verdict', '')}\n{seq}")
+    return Response(
+        content="\n".join(lines) + ("\n" if lines else ""),
+        media_type="text/plain",
+        headers={"Content-Disposition": f'attachment; filename="plate_{job_id}_{profile}.fasta"'},
+    )
 
 
 @router.get("/{job_id}/rankings")
@@ -267,7 +385,7 @@ async def get_structure(job_id: str, path: str):
 
     base_dir = (Path(job["out_dir"]) / "top_designs").resolve()
     file_path = (base_dir / path).resolve()
-    if not file_path.exists() or ".." in path or not str(file_path).startswith(str(base_dir)):
+    if not file_path.exists() or ".." in path or not file_path.is_relative_to(base_dir):
         raise HTTPException(404, "Structure file not found")
 
     media = "chemical/x-cif" if file_path.suffix == ".cif" else "chemical/x-pdb"
@@ -299,7 +417,7 @@ async def get_molecule_file(job_id: str, path: str):
             continue
         # Direct match
         file_path = (base_dir / path).resolve()
-        if file_path.exists() and str(file_path).startswith(str(base_dir)):
+        if file_path.exists() and file_path.is_relative_to(base_dir):
             if file_path.suffix == ".sdf":
                 return FileResponse(file_path, media_type="chemical/x-mdl-sdfile")
             elif file_path.suffix == ".pdb":
@@ -308,7 +426,7 @@ async def get_molecule_file(job_id: str, path: str):
                 return FileResponse(file_path)
         # Recursive search (for nested tool output dirs)
         for match in base_dir.rglob(path):
-            if match.is_file() and str(match.resolve()).startswith(str(base_dir)):
+            if match.is_file() and match.resolve().is_relative_to(base_dir):
                 if match.suffix == ".sdf":
                     return FileResponse(match, media_type="chemical/x-mdl-sdfile")
                 elif match.suffix == ".pdb":
@@ -316,7 +434,8 @@ async def get_molecule_file(job_id: str, path: str):
                 else:
                     return FileResponse(match)
 
-    # Last resort: look up sdf_path from rankings.csv (reranked runs with absolute paths)
+    # Last resort: look up sdf_path from rankings.csv (confined to allowed output bases)
+    allowed_roots = [out_dir, OUTPUTS_BASE.resolve(), MOLECULE_OUTPUTS_BASE.resolve()]
     csv_path = out_dir / "rankings.csv"
     if csv_path.exists() and path.endswith(".sdf"):
         design_id = path.replace("_docked.sdf", "").replace(".sdf", "")
@@ -325,12 +444,12 @@ async def get_molecule_file(job_id: str, path: str):
             for row in csv.DictReader(f):
                 if row.get("design_id") == design_id:
                     sdf = row.get("sdf_path", "")
-                    if sdf and Path(sdf).exists():
-                        return FileResponse(sdf, media_type="chemical/x-mdl-sdfile")
-                    # Try non-docked version
-                    sdf_orig = sdf.replace("_docked.sdf", ".sdf")
-                    if sdf_orig != sdf and Path(sdf_orig).exists():
-                        return FileResponse(sdf_orig, media_type="chemical/x-mdl-sdfile")
+                    for cand in (sdf, sdf.replace("_docked.sdf", ".sdf")):
+                        if not cand:
+                            continue
+                        cp = Path(cand).resolve()
+                        if cp.is_file() and any(cp.is_relative_to(r) for r in allowed_roots):
+                            return FileResponse(cp, media_type="chemical/x-mdl-sdfile")
                     break
 
     raise HTTPException(404, "File not found")

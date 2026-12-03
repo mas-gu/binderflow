@@ -85,13 +85,13 @@
 
 ```
 # Phase 1: Generate (parallel, ~12-24h)
-python generate_binders3_new.py --target target.pdb \
+python generate_binders.py --target target.pdb \
   --site "A:11-17,119-124" --length 60-80 \
   --tools rfdiffusion,boltzgen,bindcraft,pxdesign,proteina_complexa \
   --mode standard --device cuda:0 --out_dir ./campaign_site1/
 
 # Phase 2: Second site definition
-python generate_binders3_new.py --target target.pdb \
+python generate_binders.py --target target.pdb \
   --site "A:13-20,115-122" --length 60-80 \
   --tools rfdiffusion,boltzgen,pxdesign,proteina_complexa \
   --mode standard --device cuda:0 --out_dir ./campaign_site2/
