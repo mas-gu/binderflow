@@ -19,7 +19,47 @@ import re
 from pathlib import Path
 from typing import Optional
 
-import yaml
+try:
+    import yaml  # type: ignore
+except ImportError:  # pragma: no cover - stdlib fallback when PyYAML is unavailable
+    yaml = None  # type: ignore
+
+
+def _parse_simple_yaml(text: str) -> dict:
+    """Minimal stdlib parser for ProteaFlow's 2-level key/section YAML configs."""
+    data: dict = {}
+    current_section: Optional[str] = None
+    for raw_line in text.splitlines():
+        # Strip inline comments (outside quotes) and trailing whitespace
+        line = re.sub(r"\s+#.*$", "", raw_line).rstrip()
+        if not line or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        stripped = line.strip()
+        if ":" not in stripped:
+            continue
+        key, val = stripped.split(":", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        if indent == 0:
+            if val == "":
+                current_section = key
+                data.setdefault(key, {})
+            else:
+                current_section = None
+                data[key] = val
+        elif current_section is not None and isinstance(data.get(current_section), dict):
+            data[current_section][key] = val
+    return data
+
+
+def _load_yaml_file(path: Path) -> dict:
+    text = path.read_text(encoding="utf-8")
+    if yaml is not None:
+        return yaml.safe_load(text) or {}
+    return _parse_simple_yaml(text)
 
 
 _CONFIG_DIR = Path(__file__).resolve().parent
@@ -48,15 +88,21 @@ def _expand(value: str, context: dict) -> str:
 class ProteaFlowConfig:
     """Central configuration for all ProteaFlow paths and settings."""
 
-    def __init__(self):
+    def __init__(self, config_path: Optional[Path | str] = None):
         self._raw = {}
+        env_cfg = os.environ.get("PROTEAFLOW_CONFIG")
+        if config_path is not None:
+            self._config_path = Path(config_path).expanduser().resolve()
+        elif env_cfg:
+            self._config_path = Path(env_cfg).expanduser().resolve()
+        else:
+            self._config_path = _CONFIG_PATH
         self._load()
 
     def _load(self):
-        """Load config.yaml if it exists."""
-        if _CONFIG_PATH.exists():
-            with open(_CONFIG_PATH) as f:
-                self._raw = yaml.safe_load(f) or {}
+        """Load config YAML if it exists."""
+        if self._config_path.exists():
+            self._raw = _load_yaml_file(self._config_path)
 
         # Resolve base directories (PROTEAFLOW_* > BINDER_* > config.yaml > defaults)
         self.software_dir = (

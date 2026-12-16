@@ -1,0 +1,71 @@
+# ProteaFlow HPC / SLURM Cluster Configuration Example
+# (including University of Birmingham BlueBEAR GPU / generic SLURM HPC clusters)
+#
+# Usage:
+#   Option 1: Copy to repo root as `config.yaml` (gitignored):
+#       cp configs/cluster_example.yaml config.yaml
+#   Option 2: Point `PROTEAFLOW_CONFIG` at a cluster-specific file in a SLURM job script:
+#       export PROTEAFLOW_CONFIG=/path/to/cluster_config.yaml
+#   Option 3: Override base directories directly via environment variables:
+#       export PROTEAFLOW_SOFTWARE_DIR=/rds/projects/<project_id>/software
+#       export PROTEAFLOW_WEIGHTS_DIR=/rds/projects/<project_id>/weights
+#
+# Example SLURM submission header (e.g., BlueBEAR GPU / A100 node):
+#   #!/bin/bash
+#   #SBATCH --job-name=proteaflow_campaign
+#   #SBATCH --qos=bbgpu
+#   #SBATCH --gres=gpu:a100:1
+#   #SBATCH --cpus-per-task=16
+#   #SBATCH --mem=64G
+#   #SBATCH --time=24:00:00
+#   export PROTEAFLOW_CONFIG="$PWD/configs/cluster_example.yaml"
+#   python generate_binders.py --target target.pdb --site "A:54,56,58" --mode standard --out_dir "$TMPDIR/run_01"
+
+# ──────────────────────────────────────────────────────────────────
+# Shared HPC / RDS base directories (parameterized, no user paths)
+# ──────────────────────────────────────────────────────────────────
+software_dir: /rds/projects/shared_group/proteaflow/software
+weights_dir: /rds/projects/shared_group/proteaflow/weights
+
+# ──────────────────────────────────────────────────────────────────
+# Tool installations (resolved relative to ${software_dir} / ${weights_dir})
+# ──────────────────────────────────────────────────────────────────
+tools:
+  rfdiffusion_dir: ${software_dir}/RFdiffusion
+  rfdiffusion_ckpt: ${weights_dir}/rfdiffusion/Complex_base_ckpt.pt
+  ligandmpnn_dir: ${software_dir}/LigandMPNN
+  ligandmpnn_ckpt: ${weights_dir}/ligandmpnn/proteinmpnn_v_48_020.pt
+  bindcraft_dir: ${software_dir}/BindCraft
+  netsolp_dir: ${software_dir}/NetSolP-1.0/PredictionServer
+  bindcraft2_dir: ${software_dir}/BindCraft2
+  bindcraft2_weights: ${weights_dir}/bindcraft2
+  pxdesign_dir: ${software_dir}/PXDesign
+  proteina_dir: ${software_dir}/Proteina
+  proteina_ckpt: ${weights_dir}/proteina/proteina_v1.1_DFS_200M_tri.ckpt
+  proteina_complexa_dir: ${software_dir}/Proteina-Complexa
+  proteina_complexa_venv: ${software_dir}/Proteina-Complexa/.venv
+  rfd3_weights: ${weights_dir}/foundry
+
+# ──────────────────────────────────────────────────────────────────
+# Conda environments (prefix paths recommended on shared HPC storage)
+# ──────────────────────────────────────────────────────────────────
+conda_envs:
+  rfdiffusion: ${software_dir}/envs/rfdiffusion
+  mpnn: ${software_dir}/envs/mpnn
+  boltzgen: ${software_dir}/envs/boltzgen
+  bindcraft: ${software_dir}/envs/BindCraft
+  bindcraft2: ${software_dir}/envs/bindcraft2
+  pxdesign: ${software_dir}/envs/pxdesign
+  proteina: ${software_dir}/envs/proteina_env
+  esmfold: ${software_dir}/envs/esmfold
+  boltz: ${software_dir}/envs/boltz
+  rfdiffusion3: ${software_dir}/envs/rfdiffusion3
+
+# ──────────────────────────────────────────────────────────────────
+# Web / campaign output directories (scratch or project storage)
+# ──────────────────────────────────────────────────────────────────
+web:
+  outputs_dir: ./outputs
+  shared_data_dir: ./data
+  outputs_mol_dir: ./outputs_mol
+  libraries_dir: ./libraries

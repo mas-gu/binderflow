@@ -1,10 +1,12 @@
-# proteaflow
+# ProteaFlow (formerly `binderflow`)
+
+*Multi-algorithm generative protein binder and small-molecule design coupled to unified cross-tool structure validation, physics scoring, and 6-axis candidate judgement.*
+
+> **Note:** Previously developed under the working name `binderflow` (`github.com/mas-gu/binderflow`); renamed `ProteaFlow` to avoid overlap with unrelated SLURM wrappers.
 
 **Author:** Guillaume Mas
 
-Design protein binders without writing code.
-
-ProteaFlow runs eleven generative AI tools (8 protein binder generators + 3 small-molecule SBDD generators), validates every design, and judges candidates across 6 orthogonal axes — all through a simple web interface or CLI built for research labs.
+ProteaFlow orchestrates eleven generative AI tools (8 protein binder generators + 3 small-molecule SBDD generators), validates every design through uniform re-prediction and physics scoring, and judges candidates across 6 orthogonal axes with Pareto fronts and Quality-Diversity experimental plate selection — all through a FastAPI web interface or CLI built for research labs and HPC clusters.
 
 🌐 **[Visit the ProteaFlow landing page →](https://mas-gu.github.io/binderflow/)**
 
@@ -162,9 +164,11 @@ Each tool runs in its own isolated conda environment. Install each tool followin
 Set environment variables to point to your tool installations:
 
 ```bash
-# Required: copy config.example.yaml -> config.yaml, or set env vars:
-export PROTEAFLOW_SOFTWARE_DIR="$HOME/data/software"   # legacy BINDER_SOFTWARE_DIR also supported
-export PROTEAFLOW_WEIGHTS_DIR="$HOME/data/weights"     # legacy BINDER_WEIGHTS_DIR also supported
+# Workstation: copy config.example.yaml -> config.yaml
+# HPC / SLURM clusters (e.g., BlueBEAR GPU): copy or point PROTEAFLOW_CONFIG at configs/cluster_example.yaml
+export PROTEAFLOW_CONFIG="$PWD/configs/cluster_example.yaml"   # optional custom YAML path
+export PROTEAFLOW_SOFTWARE_DIR="$HOME/data/software"           # legacy BINDER_SOFTWARE_DIR also supported
+export PROTEAFLOW_WEIGHTS_DIR="$HOME/data/weights"             # legacy BINDER_WEIGHTS_DIR also supported
 
 # Optional: override individual tool paths
 export RFDIFFUSION_DIR="$HOME/data/software/RFdiffusion"
@@ -738,9 +742,11 @@ This writes `judgement.csv`, `scorecard.json`, and `plate_selection.csv` to `--r
 
 *(Note: the legacy PyQt6 `binder_browser` desktop app has been retired in favor of the FastAPI web interface and `proteaflow.judgement`.)*
 
-### Running Unit Tests (Pure Stdlib, No GPU Required)
+### Running Unit Tests (CPU-Only, No GPU Required)
 
 ```bash
+pytest
+# or with pure Python stdlib unittest:
 python3 -m unittest discover -s tests -v
 ```
 
@@ -779,4 +785,4 @@ Each design tool has its own license — you are responsible for complying with 
 
 ## Citation
 
-If you use this pipeline, please cite the individual design tools used in your study.
+If you use ProteaFlow in your research, please cite this repository (see [`CITATION.cff`](CITATION.cff)) as well as the individual design and validation tools used in your study.

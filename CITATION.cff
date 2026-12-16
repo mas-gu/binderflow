@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+title: "ProteaFlow (formerly binderflow): Multi-algorithm generative protein binder and small-molecule design with multi-axis validation"
+message: "If you use ProteaFlow in your research, please cite this repository."
+type: software
+version: "3.0.0"
+authors:
+  - given-names: Guillaume
+    family-names: Mas
+    affiliation: "Biozentrum, University of Basel"
+repository-code: "https://github.com/mas-gu/binderflow"
+url: "https://mas-gu.github.io/binderflow/"
+license: MIT
+keywords:
+  - de novo protein design
+  - protein binder engineering
+  - structure-based drug design
+  - multi-axis candidate judgement
+  - Pareto and quality-diversity selection

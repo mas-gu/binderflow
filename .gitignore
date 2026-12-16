@@ -12,11 +12,31 @@ MSA_LOCAL.md
 RUN_COMMANDS.md
 CANONICAL.md
 
-# Python
+# Python & packaging
 __pycache__/
 *.pyc
 *.pyo
 *.egg-info/
+.pytest_cache/
+build/
+dist/
+
+# Model checkpoints & weights
+*.ckpt
+*.pt
+*.pth
+*.safetensors
+
+# IP & campaign sequence/coordinate guardrail:
+# Never stage raw experimental/campaign structures or FASTAs by accident.
+# Only explicitly whitelisted public reference structures under examples/ are allowed.
+*.pdb
+*.cif
+*.mmcif
+*.fasta
+*.fa
+!examples/reference_structures/*.pdb
+!examples/reference_structures/*.cif
 
 # Databases (contain per-machine job data)
 *.db
@@ -50,4 +70,9 @@ Thumbs.db
 *.bak_*
 *.orig
 outputs/
+outputs_mol/
+campaigns/
+store/
+data/
+libraries/
 run_server.sh
