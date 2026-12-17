@@ -277,6 +277,18 @@
                     <p class="text-xs text-slate-600 mt-1">Scaffolded formats (VHH, scFv, Fab, ARP)
                     carry their own binder length and ignore the Length field.</p>
                 </div>
+                <div>
+                    <label class="block text-xs text-slate-500 mb-1">Orthogonal Blind Panel (Metal cf-af3)</label>
+                    <input type="text" name="blind_models" placeholder="e.g. af3,protenix2"
+                           class="w-full bg-slate-800 border border-slate-600 rounded px-2 py-1 text-sm">
+                    <p class="text-xs text-slate-600 mt-1">Unconstrained blind docking (never averaged with pocket Boltz-2).</p>
+                </div>
+                <div>
+                    <label class="block text-xs text-slate-500 mb-1">Blind Panel Top-K</label>
+                    <input type="number" name="blind_top" value="10" min="1" max="100"
+                           class="w-full bg-slate-800 border border-slate-600 rounded px-2 py-1 text-sm">
+                    <p class="text-xs text-slate-600 mt-1">Top-ranked designs tested for &ge;2-model pose convergence (&le;2.5 &Aring;).</p>
+                </div>
             </div>
         </details>
     </div>
@@ -783,9 +795,9 @@
             formData.append('bindcraft2_modality', form.bindcraft2_modality.value);
 
             // Advanced options
-            ['max_site_dist', 'min_site_fraction', 'filter_site_pae', 'esmfold_plddt_threshold'].forEach(field => {
+            ['max_site_dist', 'min_site_fraction', 'filter_site_pae', 'esmfold_plddt_threshold', 'blind_models', 'blind_top'].forEach(field => {
                 const val = form[field]?.value;
-                if (val) formData.append(field, val);
+                if (val && String(val).trim() !== '') formData.append(field, String(val).trim());
             });
         }
 
@@ -871,8 +883,15 @@
             if (bcf2 && bcf2 !== 'no_filters') parts.push('--bindcraft2_filters ' + bcf2);
             const mod2 = form.bindcraft2_modality.value;
             if (mod2 && mod2 !== 'binder') parts.push('--bindcraft2_modality ' + mod2);
+            const bmods = form.blind_models?.value?.trim();
+            if (bmods) {
+                parts.push('--blind_models ' + bmods);
+                const btop = form.blind_top?.value?.trim();
+                if (btop && btop !== '10') parts.push('--blind_top ' + btop);
+            }
 
-            out.textContent = 'CUDA_VISIBLE_DEVICES=' + form.gpu_id.value + ' \\\n  ' + parts.join(' \\\n  ');
+            const isMetalOnly = tools.length > 0 && tools.every(t => t === 'rfd4p');
+            out.textContent = (isMetalOnly ? '' : 'CUDA_VISIBLE_DEVICES=' + form.gpu_id.value + ' \\\n  ') + parts.filter(p => !(isMetalOnly && p === '--device cuda:0')).join(' \\\n  ');
         }
         out.classList.remove('hidden');
     });

@@ -69,6 +69,11 @@ async def create_job(
     bindcraft2_modality: str = Form("binder"),
     n_tag: str = Form(""),
     c_tag: str = Form(""),
+    # Apple Silicon Metal & unconstrained blind orthogonal panel params
+    backend: str = Form("auto"),
+    blind_models: str = Form(""),
+    blind_top: int = Form(10),
+    no_msa_server: bool = Form(False),
     # Molecule-specific params (optional, only used when job_type="molecule"/"mol_rerank")
     library: str = Form(""),
     no_vina: str = Form(""),
@@ -245,6 +250,10 @@ async def create_job(
         "results_dir": results_dir,
         "n_tag": n_tag.strip(),
         "c_tag": c_tag.strip(),
+        "backend": backend.strip() if backend else "auto",
+        "blind_models": blind_models.strip() if blind_models else "",
+        "blind_top": blind_top,
+        "no_msa_server": no_msa_server,
     }
 
     if job_type == "molecule":

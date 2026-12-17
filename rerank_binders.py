@@ -88,7 +88,7 @@ from pathlib import Path
 # Import from generate_binders — single source of truth for validation & ranking
 from generate_binders import (
     # Constants
-    ALL_TOOLS, PROTEINA_COMPLEXA_DIR,
+    ALL_TOOLS, PROTEINA_COMPLEXA_DIR, CF_AF3_BIN,
     IPTM_NATIVE_TOOLS, BACKBONE_ONLY_TOOLS,
     # Helpers
     log, _safe_float, _get_tool_from_design_id,
@@ -112,6 +112,7 @@ from generate_binders import (
     write_rankings_csv, copy_top_designs, plot_dashboard,
     run_plip_analysis,
 )
+from proteaflow import metal_backend as _metal
 from proteaflow.judgement.pae_metrics import compute_all_pae_metrics as _compute_pae_sota
 from proteaflow.judgement.axes import evaluate_campaign as _evaluate_campaign
 
@@ -780,9 +781,16 @@ def collect_rfdiffusion3(tool_dir):
     return designs
 
 
+def collect_rfd4p(tool_dir, chain_id=None, target_path=None):
+    """Collect designs from an existing rfd4p/ (Apple Silicon Metal) output directory."""
+    tseq = pdb_chain_seq(target_path, chain_id) if (target_path and chain_id) else ""
+    return _metal.collect_rfd4p_designs(tool_dir, target_seq=tseq, chain_id=chain_id or "A")
+
+
 COLLECTORS = {
     "rfdiffusion":       collect_rfdiffusion,
     "rfdiffusion3":      collect_rfdiffusion3,
+    "rfd4p":             collect_rfd4p,
     "boltzgen":          collect_boltzgen,
     "bindcraft":         collect_bindcraft,
     "bindcraft2":        collect_bindcraft2,
@@ -831,6 +839,7 @@ def load_existing_esmfold(designs, val_dir, restrict_to_source=False):
 
     esm_dir = Path(val_dir) / "esmfold"
     monomer_dir = Path(val_dir) / "boltz_monomer"
+    metal_mono_dir = Path(val_dir) / "metal_monomer"
     loaded = 0
 
     # Load failed results from rankings.csv (if exists)
@@ -855,7 +864,7 @@ def load_existing_esmfold(designs, val_dir, restrict_to_source=False):
         except Exception:
             pass  # CSV parsing failed, skip
 
-    if not esm_dir.exists() and not monomer_dir.exists() and not failed_plddt:
+    if not esm_dir.exists() and not monomer_dir.exists() and not metal_mono_dir.exists() and not failed_plddt:
         return 0
 
     for d in designs:
@@ -884,6 +893,21 @@ def load_existing_esmfold(designs, val_dir, restrict_to_source=False):
                     continue
                 except Exception:
                     pass
+
+        # Try Metal monomer CIFs (validation/metal_monomer/{did}_{hash}.cif)
+        if metal_mono_dir.exists():
+            mcifs = []
+            for try_id in (did, orig_did):
+                mcifs = sorted(metal_mono_dir.glob(f"{try_id}_*.cif"))
+                if mcifs:
+                    break
+            if mcifs:
+                rpl = _metal._residue_plddts_from_structure(mcifs[0], ("A",))
+                if rpl:
+                    d["esmfold_plddt"] = round(sum(rpl) / len(rpl), 2)
+                    d["esmfold_pdb"] = str(mcifs[0])
+                    loaded += 1
+                    continue
 
         # Try legacy ESMFold PDB (old format)
         pdb_path = esm_dir / f"{did}.pdb" if esm_dir.exists() else None
@@ -934,10 +958,66 @@ def load_existing_boltz(designs, val_dir, site_row_indices=None,
         0-based row indices in the PAE matrix for site-specific PAE extraction.
     """
     boltz_dir = Path(val_dir) / "boltz"
-    if not boltz_dir.exists():
+    metal_boltz_dir = Path(val_dir) / "metal_boltz"
+    if not boltz_dir.exists() and not metal_boltz_dir.exists():
         return 0
 
     loaded = 0
+    if metal_boltz_dir.exists():
+        tlen = len(target_seq or "")
+        for d in designs:
+            if _foreign_design(d, val_dir, restrict_to_source):
+                continue
+            did = d["design_id"]
+            orig_did = d.get("_orig_design_id", did)
+            mcifs = []
+            for try_id in (did, orig_did):
+                mcifs = sorted(
+                    p for p in metal_boltz_dir.glob(f"{try_id}_*.cif")
+                    if _metal.is_cf_af3_primary_cif(p)
+                )
+                if mcifs:
+                    break
+            if not mcifs:
+                continue
+            if "boltz_iptm" not in d or d.get("_boltz_src") == str(val_dir):
+                d["complex_cif"] = str(mcifs[0])
+            if "boltz_iptm" in d:
+                continue
+            if tlen > 0:
+                m = _metal.parse_cf_af3_complex_metrics(
+                    mcifs[0],
+                    target_len=tlen,
+                    binder_core_len=len(d.get("binder_sequence", "")),
+                    n_tag_len=len(n_tag),
+                    c_tag_len=len(c_tag),
+                    site_row_indices_0based=site_row_indices,
+                    has_holo_ligands=bool(holo_ligands),
+                )
+                if m["iptm"] == m["iptm"]:
+                    d["boltz_iptm"] = m["iptm"]
+                    d["boltz_ptm"] = m["ptm"]
+                    d["boltz_confidence"] = m["confidence"]
+                    d["boltz_protein_iptm"] = m["protein_iptm"]
+                    d["boltz_complex_plddt"] = m["complex_plddt"]
+                    d["boltz_iplddt"] = m["iplddt"]
+                    d["boltz_binder_plddt"] = m["binder_plddt"]
+                    d["boltz_min_interface_pae"] = m["min_interface_pae"]
+                    d["boltz_mean_interface_pae"] = m["mean_interface_pae"]
+                    d["boltz_site_min_pae"] = m["site_min_pae"]
+                    d["boltz_site_mean_pae"] = m["site_mean_pae"]
+                    d["boltz_ipsae_min"] = m["ipsae_min"]
+                    d["boltz_ipsae_max"] = m["ipsae_max"]
+                    d["boltz_ipsae_t2b"] = m["ipsae_t2b"]
+                    d["boltz_ipsae_b2t"] = m["ipsae_b2t"]
+                    d["boltz_lis"] = m["lis"]
+                    d["boltz_actifptm"] = m["actifptm"]
+                    if m["pDockQ"] == m["pDockQ"]:
+                        d["pDockQ"] = m["pDockQ"]
+                    d["_boltz_src"] = str(val_dir)
+                    loaded += 1
+    if not boltz_dir.exists():
+        return loaded
     _n_key_mismatch = [0]
     # Batch mode output: validation/boltz/boltz_results_batch_inputs/predictions/{design_id}/
     batch_pred_dir = boltz_dir / "boltz_results_batch_inputs" / "predictions"
@@ -1360,6 +1440,16 @@ def main():
     parser.add_argument("--plip_top", type=int, default=10,
                         help="Number of top designs to run PLIP interaction analysis on "
                              "(default: 10). Set to 0 to disable.")
+    parser.add_argument("--backend", choices=["auto", "cuda", "metal"],
+                        default="auto",
+                        help="Validation compute backend: 'auto' (default), 'cuda', or 'metal'.")
+    parser.add_argument("--blind_models", default="",
+                        help="Optional comma-separated unconstrained blind validation models via cf-af3 "
+                             "(e.g. 'af3,protenix2').")
+    parser.add_argument("--blind_top", type=int, default=10,
+                        help="Number of top-ranked candidates sent to --blind_models (default: 10).")
+    parser.add_argument("--no_msa_server", action="store_true",
+                        help="Skip ColabFold MMseqs2 API query on Metal unless already cached.")
     parser.add_argument("--dry_run", action="store_true",
                         help="Print actions without executing")
     args = parser.parse_args()
@@ -1614,7 +1704,7 @@ def main():
     _holo = [x.strip() for x in str(getattr(args, "holo_ligands", "") or "").split(",") if x.strip()]
     if _holo:
         log(f"  Holo mode: {', '.join(_holo)} — scoring on protein-protein iPTM")
-    n_esm = n_boltz = n_rosetta = 0
+    n_esm = n_boltz = n_rosetta = n_blind = 0
     for rd in results_dirs:
         rd_val = rd / "validation"
         if not args.reprediction:
@@ -1636,6 +1726,13 @@ def main():
                                            site_max_distance=args.site_max_distance)
             n_rosetta += load_existing_rosetta(all_designs, rd_val,
                                                restrict_to_source=_restrict)
+            n_blind += _metal.load_existing_blind_metal(
+                all_designs, rd_val,
+                target_seq=(tchain or {}).get("sequence") or "",
+                n_tag=args.n_tag, c_tag=args.c_tag,
+                holo_ligands=_holo or None,
+                foreign_filter=(lambda d, _v=rd_val, _r=_restrict: _foreign_design(d, _v, _r)),
+            )
 
     # Load from out_dir/validation (own cache — skip duplicate load when running in-place)
     if val_dir.exists() and (args.reprediction or out_dir not in results_dirs):
@@ -1649,10 +1746,17 @@ def main():
                                        force_site=args.force_site,
                                        site_max_distance=args.site_max_distance)
         n_rosetta += load_existing_rosetta(all_designs, val_dir)
+        n_blind += _metal.load_existing_blind_metal(
+            all_designs, val_dir,
+            target_seq=(tchain or {}).get("sequence") or "",
+            n_tag=args.n_tag, c_tag=args.c_tag,
+            holo_ligands=_holo or None,
+        )
 
-    if n_esm or n_boltz or n_rosetta:
+    if n_esm or n_boltz or n_rosetta or n_blind:
         log(f"\nExisting validation results loaded:")
         if n_esm:     log(f"  Boltz-2 monomer: {n_esm}/{len(all_designs)} designs")
+        if n_blind:   log(f"  Blind panel:     {n_blind}/{len(all_designs)} designs")
         if n_boltz:   log(f"  Boltz-2: {n_boltz}/{len(all_designs)} designs")
         if n_rosetta: log(f"  Rosetta: {n_rosetta}/{len(all_designs)} designs")
     if args.reprediction:
@@ -1679,7 +1783,7 @@ def main():
             log(f"STEP: Boltz-2 monomer pre-filter ({len(need_esm)} new designs)")
             log(f"{'─' * 50}")
             validate_boltz_monomer(need_esm, val_dir, args.esmfold_plddt_threshold, args.dry_run,
-                                  n_tag=args.n_tag, c_tag=args.c_tag)
+                                  n_tag=args.n_tag, c_tag=args.c_tag, backend=args.backend)
         else:
             log(f"\nBoltz-2 monomer: all applicable designs already validated")
 
@@ -1730,7 +1834,9 @@ def main():
                 # design run used.
                 force_site=args.force_site,
                 site_max_distance=args.site_max_distance,
-                holo_ligands=_holo or None)
+                holo_ligands=_holo or None,
+                backend=args.backend,
+                use_msa_server=not args.no_msa_server)
         else:
             log(f"\nBoltz-2: all applicable designs already validated")
 
@@ -1796,7 +1902,7 @@ def main():
             log(f"\n{'─' * 50}")
             log(f"STEP: Rosetta scoring ({len(need_rosetta)} {'re-scored' if args.rerun_rosetta else 'new'} designs)")
             log(f"{'─' * 50}")
-            rosetta_score_interfaces(need_rosetta, val_dir, dry_run=args.dry_run)
+            rosetta_score_interfaces(need_rosetta, val_dir, dry_run=args.dry_run, backend=args.backend)
         else:
             log(f"\nRosetta: all designs with structures already scored")
 
@@ -1806,6 +1912,7 @@ def main():
     for rd in search_dirs:
         # Check Boltz-2 monomer CIFs first (new format), then legacy ESMFold PDBs
         monomer_pred_dir = rd / "validation" / "boltz_monomer" / "boltz_results_batch_inputs" / "predictions"
+        metal_mono_dir = rd / "validation" / "metal_monomer"
         esmfold_dir = rd / "validation" / "esmfold"
         # Same cross-dir hazard as the cache loaders: `orig_did` is identical
         # across independent runs, so without this a design from dir B picks up
@@ -1827,8 +1934,15 @@ def main():
                     n_restored += 1
                     break
             else:
+                if metal_mono_dir.exists():
+                    for try_id in (did, orig_did):
+                        mcifs = sorted(metal_mono_dir.glob(f"{try_id}_*.cif"))
+                        if mcifs:
+                            d["esmfold_pdb"] = str(mcifs[0])
+                            n_restored += 1
+                            break
                 # Try legacy ESMFold PDB
-                if esmfold_dir.exists():
+                if "esmfold_pdb" not in d and esmfold_dir.exists():
                     for try_id in (did, orig_did):
                         esm_pdb = esmfold_dir / f"{try_id}.pdb"
                         if esm_pdb.exists():
@@ -2011,6 +2125,28 @@ def main():
     for _i, _d in enumerate(_rk):
         _d["rank"] = _i + 1
     all_ranked[:] = _rk + _un
+
+    if args.blind_models:
+        _bmodels = _metal.parse_blind_models_arg(args.blind_models)
+        _ranked_for_blind = [d for d in all_ranked if d.get("rank") is not None]
+        if _bmodels and _ranked_for_blind:
+            log(f"\n{'─' * 50}")
+            log(f"STEP: Unconstrained orthogonal blind docking ({','.join(_bmodels)}, top {args.blind_top})")
+            log(f"{'─' * 50}")
+            _metal.validate_blind_panel_metal(
+                _ranked_for_blind,
+                target_seq,
+                val_dir,
+                models=_bmodels,
+                top_k=args.blind_top,
+                n_tag=args.n_tag,
+                c_tag=args.c_tag,
+                holo_ligands=_holo or None,
+                use_msa_server=not args.no_msa_server,
+                dry_run=args.dry_run,
+                cf_af3_bin=CF_AF3_BIN or None,
+                log_fn=log,
+            )
 
     # Multi-axis judgement evaluation (CPU, milliseconds)
     _j_profile = "beta_sheet_binder" if args.ss_bias == "beta" else "minibinder_default"

@@ -30,6 +30,10 @@ tools:
   proteina_complexa_dir: ${software_dir}/Proteina-Complexa
   proteina_complexa_venv: ${software_dir}/Proteina-Complexa/.venv
   rfd3_weights: ${weights_dir}/foundry
+  # Optional Apple Silicon Metal binaries (auto-detected from PATH / ~/.local/opt/colabfold-metal if omitted)
+  cf_af3: ~/.local/opt/colabfold-metal/cf-af3
+  cf_rfd4p: ~/.local/opt/colabfold-metal/cf-rfd4p
+  cf_ef2: ~/.local/opt/colabfold-metal/cf-ef2
 
 # ──────────────────────────────────────────────────────────────────
 # Conda environments

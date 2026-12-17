@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Set, Tuple
 ALL_BINDER_TOOLS: List[str] = [
     "rfdiffusion",
     "rfdiffusion3",
+    "rfd4p",
     "boltzgen",
     "bindcraft",
     "bindcraft2",
@@ -31,6 +32,7 @@ ALL_MOLECULE_TOOLS: List[str] = [
 TOOL_COLORS: Dict[str, str] = {
     "rfdiffusion":       "#E53935",
     "rfdiffusion3":      "#00BCD4",
+    "rfd4p":             "#D81B60",
     "boltzgen":          "#43A047",
     "bindcraft":         "#1E88E5",
     "bindcraft2":        "#7CB342",
@@ -47,6 +49,7 @@ MOLECULE_TOOL_COLORS: Dict[str, str] = {
 }
 
 TOOL_PREFIXES: Dict[str, str] = {
+    "rfd4p_": "rfd4p",
     "rfd3_": "rfdiffusion3",
     "rfd_": "rfdiffusion",
     "rfdiffusion3_": "rfdiffusion3",
@@ -73,7 +76,7 @@ TOOL_PREFIXES: Dict[str, str] = {
 }
 
 _FALLBACK_TOOL_NAMES = [
-    "rfdiffusion3", "rfdiffusion", "boltzgen",
+    "rfd4p", "rfdiffusion3", "rfdiffusion", "boltzgen",
     "bindcraft2", "bindcraft", "pxdesign",
     "proteina_complexa", "proteina",
     "pocketflow", "molcraft", "pocketxmol", "library",
@@ -324,6 +327,72 @@ METRIC_REGISTRY: Dict[str, Dict[str, Any]] = {
         "unit": "", "good": 0.85, "warn": 0.60, "fail": 0.35,
         "description": "Fraction of core validation axes actually measured (prevents blind pass-through).",
     },
+    # Unconstrained orthogonal blind docking panel (kept strictly separate from pocket-conditioned boltz_*)
+    "blind_models_on_epitope": {
+        "label": "Blind Models On-Epitope", "axis": "meta", "higher_better": True,
+        "unit": "", "good": 2.0, "warn": 1.0, "fail": 0.0,
+        "description": "Count of unconstrained blind models (AF3/Protenix-2/IntelliFold-2) placing binder <= 2.5 A from pocket pose with ipSAE_min >= 0.25.",
+    },
+    "af3_free_iptm": {
+        "label": "AF3 Blind iPTM", "axis": "meta", "higher_better": True,
+        "unit": "", "good": 0.80, "warn": 0.60, "fail": 0.40,
+        "description": "Unconstrained AlphaFold 3 (--defaults) blind docking iPTM (never averaged with pocket-Boltz-2).",
+    },
+    "af3_free_ipsae_min": {
+        "label": "AF3 Blind ipSAE", "axis": "meta", "higher_better": True,
+        "unit": "", "good": 0.55, "warn": 0.35, "fail": 0.25,
+        "description": "Unconstrained AlphaFold 3 (--defaults) blind docking ipSAE_min.",
+    },
+    "af3_free_pose_rmsd": {
+        "label": "AF3 Pose RMSD", "axis": "meta", "higher_better": False,
+        "unit": "A", "good": 2.5, "warn": 5.0, "fail": 10.0,
+        "description": "Target-anchored binder CA RMSD between unconstrained AF3 and pocket-conditioned Boltz-2 (<= 2.5 A = on-epitope).",
+    },
+    "px2_free_iptm": {
+        "label": "Protenix-2 Blind iPTM", "axis": "meta", "higher_better": True,
+        "unit": "", "good": 0.80, "warn": 0.60, "fail": 0.40,
+        "description": "Unconstrained Protenix-2 (--defaults --msa-draw=prefix) blind docking iPTM.",
+    },
+    "px2_free_ipsae_min": {
+        "label": "Protenix-2 Blind ipSAE", "axis": "meta", "higher_better": True,
+        "unit": "", "good": 0.55, "warn": 0.35, "fail": 0.25,
+        "description": "Unconstrained Protenix-2 (--defaults --msa-draw=prefix) blind docking ipSAE_min.",
+    },
+    "px2_free_pose_rmsd": {
+        "label": "Protenix-2 Pose RMSD", "axis": "meta", "higher_better": False,
+        "unit": "A", "good": 2.5, "warn": 5.0, "fail": 10.0,
+        "description": "Target-anchored binder CA RMSD between unconstrained Protenix-2 and pocket-conditioned Boltz-2 (<= 2.5 A = on-epitope).",
+    },
+    "if2_free_iptm": {
+        "label": "IntelliFold-2 Blind iPTM", "axis": "meta", "higher_better": True,
+        "unit": "", "good": 0.80, "warn": 0.60, "fail": 0.40,
+        "description": "Unconstrained IntelliFold-2 blind docking iPTM.",
+    },
+    "if2_free_ipsae_min": {
+        "label": "IntelliFold-2 Blind ipSAE", "axis": "meta", "higher_better": True,
+        "unit": "", "good": 0.55, "warn": 0.35, "fail": 0.25,
+        "description": "Unconstrained IntelliFold-2 blind docking ipSAE_min.",
+    },
+    "if2_free_pose_rmsd": {
+        "label": "IntelliFold-2 Pose RMSD", "axis": "meta", "higher_better": False,
+        "unit": "A", "good": 2.5, "warn": 5.0, "fail": 10.0,
+        "description": "Target-anchored binder CA RMSD between unconstrained IntelliFold-2 and pocket-conditioned Boltz-2.",
+    },
+    "boltz2_free_iptm": {
+        "label": "Boltz-2 Free iPTM", "axis": "meta", "higher_better": True,
+        "unit": "", "good": 0.80, "warn": 0.60, "fail": 0.40,
+        "description": "Unconstrained Boltz-2 blind docking iPTM (no pocket constraint).",
+    },
+    "boltz2_free_ipsae_min": {
+        "label": "Boltz-2 Free ipSAE", "axis": "meta", "higher_better": True,
+        "unit": "", "good": 0.55, "warn": 0.35, "fail": 0.25,
+        "description": "Unconstrained Boltz-2 blind docking ipSAE_min.",
+    },
+    "boltz2_free_pose_rmsd": {
+        "label": "Boltz-2 Free Pose RMSD", "axis": "meta", "higher_better": False,
+        "unit": "A", "good": 2.5, "warn": 5.0, "fail": 10.0,
+        "description": "Target-anchored binder CA RMSD between unconstrained Boltz-2 and pocket-conditioned Boltz-2.",
+    },
 }
 
 AXIS_DEFINITIONS: List[Dict[str, Any]] = [
@@ -533,6 +602,8 @@ SCATTER_PRESETS: Dict[str, Tuple[str, str]] = {
     "Interface KE vs Surface KE": ("interface_KE_fraction", "surface_KE_fraction"),
     "Score vs Length": ("binder_length", "combined_score"),
     "Helix Fraction vs iPTM": ("binder_helix_frac", "boltz_iptm"),
+    "AF3 Blind ipSAE vs Protenix-2 Blind ipSAE": ("af3_free_ipsae_min", "px2_free_ipsae_min"),
+    "AF3 Pose RMSD vs Pocket Boltz ipSAE": ("af3_free_pose_rmsd", "boltz_ipsae_min"),
 }
 
 

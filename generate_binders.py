@@ -210,6 +210,7 @@ import matplotlib.gridspec as gridspec
 # Set BINDER_SOFTWARE_DIR and BINDER_WEIGHTS_DIR, or override individual paths.
 
 from config_loader import cfg
+from proteaflow import metal_backend as _metal
 from proteaflow.judgement.registry import TOOL_COLORS as _CANONICAL_TOOL_COLORS
 from proteaflow.judgement.pae_metrics import compute_all_pae_metrics as _compute_pae_sota
 from proteaflow.judgement.liabilities import scan_sequence_liabilities as _scan_liabilities
@@ -231,14 +232,17 @@ PROTEINA_CKPT        = cfg.tool("proteina_ckpt",         "PROTEINA_CKPT",       
 PROTEINA_COMPLEXA_DIR  = cfg.tool("proteina_complexa_dir",  "PROTEINA_COMPLEXA_DIR")
 PROTEINA_COMPLEXA_VENV = cfg.tool("proteina_complexa_venv", "PROTEINA_COMPLEXA_VENV")
 RFD3_WEIGHTS         = cfg.tool("rfd3_weights",          "RFD3_WEIGHTS",         f"{_WEIGHTS_DIR}/foundry")
+CF_AF3_BIN           = cfg.tool("cf_af3",                "PROTEAFLOW_CF_AF3",    default=" ") .strip()
+CF_RFD4P_BIN         = cfg.tool("cf_rfd4p",              "PROTEAFLOW_CF_RFD4P",  default=" ") .strip()
+CF_EF2_BIN           = cfg.tool("cf_ef2",                "PROTEAFLOW_CF_EF2",    default=" ") .strip()
 
 TOOL_COLORS = dict(_CANONICAL_TOOL_COLORS)
 ALL_TOOLS = list(TOOL_COLORS)
 
 # Tools that produce their own iPTM scores natively (no Boltz-2 re-prediction needed)
 IPTM_NATIVE_TOOLS = {"bindcraft", "bindcraft2", "boltzgen", "pxdesign", "proteina_complexa"}
-# Backbone-only generators that need Boltz-2 for iPTM scoring
-BACKBONE_ONLY_TOOLS = {"rfdiffusion", "proteina", "rfdiffusion3"}
+# Backbone / all-atom generators without internal complex iPTM that always get Boltz-2 scoring
+BACKBONE_ONLY_TOOLS = {"rfdiffusion", "proteina", "rfdiffusion3", "rfd4p"}
 
 # PyMOL/ChimeraX colour per tool. SINGLE source — the .pml writers and the PNG
 # renderer all read this. Deliberately avoids `orange`, which is reserved for the
@@ -246,6 +250,7 @@ BACKBONE_ONLY_TOOLS = {"rfdiffusion", "proteina", "rfdiffusion3"}
 PYMOL_TOOL_COLORS = {
     "rfdiffusion":       "salmon",
     "rfdiffusion3":      "palecyan",
+    "rfd4p":             "magenta",
     "boltzgen":          "palegreen",
     "bindcraft":         "lightblue",
     "bindcraft2":        "lightpink",
@@ -277,9 +282,9 @@ SS_BIAS_PARAMS = {
 # n_designs per tool for each mode. BoltzGen needs many more because most raw
 # designs are filtered internally before reaching final_ranked_designs.
 DESIGN_MODES = {
-    "test":       {"rfdiffusion":  20, "rfdiffusion3":  20, "boltzgen":    50, "bindcraft":   5, "bindcraft2":   5, "pxdesign":   20, "proteina":   20, "proteina_complexa":   20},
-    "standard":   {"rfdiffusion": 200, "rfdiffusion3": 100, "boltzgen":   500, "bindcraft":  10, "bindcraft2":  10, "pxdesign":  200, "proteina":  200, "proteina_complexa":  200},
-    "production": {"rfdiffusion": 500, "rfdiffusion3": 250, "boltzgen":  2000, "bindcraft":  20, "bindcraft2":  20, "pxdesign":  500, "proteina":  500, "proteina_complexa":  500},
+    "test":       {"rfdiffusion":  20, "rfdiffusion3":  20, "rfd4p":  20, "boltzgen":    50, "bindcraft":   5, "bindcraft2":   5, "pxdesign":   20, "proteina":   20, "proteina_complexa":   20},
+    "standard":   {"rfdiffusion": 200, "rfdiffusion3": 100, "rfd4p": 100, "boltzgen":   500, "bindcraft":  10, "bindcraft2":  10, "pxdesign":  200, "proteina":  200, "proteina_complexa":  200},
+    "production": {"rfdiffusion": 500, "rfdiffusion3": 250, "rfd4p": 250, "boltzgen":  2000, "bindcraft":  20, "bindcraft2":  20, "pxdesign":  500, "proteina":  500, "proteina_complexa":  500},
 }
 # Rough minutes per design, per tool, on one 20 GB GPU. Used to cost a SUBSET —
 # the documented "test ~4h" figure is for all 8 tools, but every real run is a
@@ -289,7 +294,7 @@ DESIGN_MODES = {
 # Calibrated so the all-8 `test` case (160 designs) lands near the ~4 h figure
 # documented for it, rather than introducing a second, disagreeing number.
 TOOL_MINUTES_PER_DESIGN = {
-    "rfdiffusion": 0.40, "rfdiffusion3": 0.60, "boltzgen": 1.40,
+    "rfdiffusion": 0.40, "rfdiffusion3": 0.60, "rfd4p": 0.45, "boltzgen": 1.40,
     "bindcraft": 7.5, "bindcraft2": 7.5, "pxdesign": 0.60,
     "proteina": 0.35, "proteina_complexa": 0.90,
 }
@@ -592,6 +597,11 @@ def _collect_partial_output(tool, tool_dir, chain_id="A", target_seq=None):
                         designs.append({"design_id": did, "binder_sequence": seq})
                 except Exception:
                     continue
+
+    elif tool == "rfd4p":
+        designs = _metal.collect_rfd4p_designs(
+            tool_dir, target_seq=target_seq or "", chain_id=chain_id
+        )
 
     log(f"  _collect_partial_output({tool}): found {len(designs)} designs")
     return designs
@@ -3703,6 +3713,35 @@ def run_rfdiffusion3(target_path, chain_id, site_resnums, length_min, length_max
     return designs
 
 
+def run_rfd4p(target_path, chain_id, site_resnums, length_min, length_max,
+              n_designs, out_dir, dry_run=False, **kwargs):
+    """
+    RFD4-Proteina (`cf-rfd4p`) native Apple Silicon Metal all-atom binder design.
+
+    Sanitizes target PDB/mmCIF inputs (clearing SEQRES tags, renumbering 1..N,
+    and verifying remapped hotspot residue identities per Hard Rule 6), then
+    generates all-atom complexes + sequences directly via `cf-rfd4p`.
+    """
+    skip_path = Path(out_dir).parent / ".skip_rfd4p"
+    designs = _metal.run_rfd4p_metal(
+        target_path=target_path,
+        chain_id=chain_id,
+        site_resnums=site_resnums,
+        length_min=length_min,
+        length_max=length_max,
+        n_designs=n_designs,
+        out_dir=out_dir,
+        dry_run=dry_run,
+        cf_rfd4p_bin=CF_RFD4P_BIN or None,
+        log_fn=log,
+        skip_file=skip_path,
+    )
+    if skip_path.exists():
+        raise SkipRequested("rfd4p skipped by user")
+    log(f"RFD4-Proteina (Metal): {len(designs)} designs collected")
+    return designs
+
+
 # ── Secondary structure analysis ──────────────────────────────────────────────
 
 def _dssp_fractions(struct_path, binder_seq_len=None):
@@ -4153,19 +4192,24 @@ def populate_binder_ss(designs):
 # ── Validation ─────────────────────────────────────────────────────────────────
 
 def validate_boltz_monomer(designs, val_dir, plddt_threshold=70.0, dry_run=False,
-                           n_tag="", c_tag=""):
-    """Stage 1: Boltz-2 monomer pre-filter (replaces ESMFold).
-
-    Folds each binder sequence independently using Boltz-2 in batch mode
-    and filters by mean pLDDT. Uses the same algorithm as the complex
-    prediction for apples-to-apples refolding RMSD comparison.
-
-    Adds to each design dict:
-        esmfold_plddt — mean binder pLDDT (0-100), key kept for backward compat
-        esmfold_pdb   — path to monomer CIF (key kept for refolding RMSD compat)
-
-    Returns list of designs passing the threshold.
-    """
+                           n_tag="", c_tag="", backend="auto"):
+    """Stage 1: Boltz-2 / ESMFold2 monomer pre-filter (CUDA or Apple Silicon Metal)."""
+    if _metal.resolve_validation_backend(backend, CF_AF3_BIN) == "metal":
+        try:
+            return _metal.validate_monomer_metal(
+                designs,
+                val_dir,
+                plddt_threshold=plddt_threshold,
+                dry_run=dry_run,
+                n_tag=n_tag,
+                c_tag=c_tag,
+                cf_af3_bin=CF_AF3_BIN or None,
+                cf_ef2_bin=CF_EF2_BIN or None,
+                log_fn=log,
+            )
+        except Exception as e:
+            record_validation_failure("boltz_monomer", e)
+            return []
     import numpy as np
 
     val_dir = Path(val_dir) / "boltz_monomer"
@@ -4417,35 +4461,32 @@ def validate_boltz(designs, target_chain_seq, val_dir,
                    max_per_tool=20, target_len=0, dry_run=False,
                    site_resnums=None, target_residues=None,
                    boltz_devices=1, n_tag="", c_tag="",
-                   force_site=False, site_max_distance=6.0, holo_ligands=None):
+                   force_site=False, site_max_distance=6.0, holo_ligands=None,
+                   backend="auto", use_msa_server=True):
     """
-    Stage 2: Boltz-2 uniform scoring of binder+target complex.
-    BATCH MODE: all monomer-passing designs are predicted in a single Boltz-2
-    invocation (model loaded once). max_per_tool is kept for API compatibility
-    but ignored — all designs are validated.
-
-    Adds to each validated design dict:
-        boltz_iptm          — interface pTM (chain B → chain A)
-        boltz_ptm           — full complex pTM
-        boltz_complex_plddt — mean pLDDT over all complex tokens (0–1, stored ×100)
-        boltz_iplddt        — interface pLDDT (0–1, stored ×100)
-        boltz_binder_plddt  — mean pLDDT of binder tokens only (0–100)
-        boltz_min_interface_pae  — min PAE value in target→binder off-diagonal block
-        boltz_mean_interface_pae — mean PAE value in same block
-        boltz_site_min_pae  — min PAE in site-residues→binder block
-        boltz_site_mean_pae — mean PAE in site-residues→binder block
-        complex_cif         — path to output CIF
-
-    Designs not sent to Boltz get nan for all boltz_* fields.
-    If site_resnums is provided, a pocket constraint steers docking to the site.
-
-    Parameters
-    ----------
-    target_residues : list of int or None
-        PDB residue numbers for the target chain (from extract_pdb_chain_info).
-        Used to convert site_resnums (PDB numbering) to 1-based sequential
-        indices for the Boltz pocket constraint and site-specific PAE.
+    Stage 2: Boltz-2 uniform scoring of binder+target complex (CUDA or Apple Silicon Metal).
     """
+    if _metal.resolve_validation_backend(backend, CF_AF3_BIN) == "metal":
+        try:
+            return _metal.validate_boltz_metal(
+                designs,
+                target_chain_seq,
+                val_dir,
+                dry_run=dry_run,
+                site_resnums=site_resnums,
+                target_residues=target_residues,
+                n_tag=n_tag,
+                c_tag=c_tag,
+                site_max_distance=site_max_distance,
+                force_site=force_site,
+                holo_ligands=holo_ligands,
+                use_msa_server=use_msa_server,
+                cf_af3_bin=CF_AF3_BIN or None,
+                log_fn=log,
+            )
+        except Exception as e:
+            record_validation_failure("boltz_complex", e)
+            return designs
     val_dir = Path(val_dir) / "boltz"
     val_dir.mkdir(parents=True, exist_ok=True)
 
@@ -5842,7 +5883,7 @@ def compute_solubility(designs, dry_run=False):
 
 # ── Rosetta interface scoring ──────────────────────────────────────────────────
 
-def rosetta_score_interfaces(designs, val_dir, dry_run=False):
+def rosetta_score_interfaces(designs, val_dir, dry_run=False, backend="auto"):
     """
     Score Boltz-validated complexes with PyRosetta InterfaceAnalyzerMover.
     Runs in the BindCraft conda env (which has PyRosetta installed).
@@ -5877,6 +5918,14 @@ def rosetta_score_interfaces(designs, val_dir, dry_run=False):
     if not to_score:
         log("Rosetta: no complex structures to score, skipping.")
         return designs
+
+    if _metal.resolve_validation_backend(backend, CF_AF3_BIN) == "metal":
+        _bc_env = cfg.conda_env_prefix("bindcraft") or cfg.conda_env("bindcraft")
+        _has_bc_env = bool(_bc_env and os.path.isabs(_bc_env) and Path(_bc_env).is_dir())
+        if not _has_bc_env:
+            log("  PyRosetta env not installed on Apple Metal host — skipping optional Rosetta scoring "
+                "(Physics axis gates marked UNMEASURED)")
+            return designs
 
     log(f"Rosetta: scoring {len(to_score)} complex structures...")
 
@@ -6669,7 +6718,20 @@ def write_rankings_csv(designs, out_path):
         "interface_n_residues", "surface_KE_fraction",
     ]
 
-    all_fields = core_fields + rfd_fields + bg_fields + bc_fields + bc2_fields + px_fields + pc_fields + rosetta_fields + ss_fields + composition_fields
+    # Unconstrained orthogonal blind docking panel (Rule 4: strictly separate from pocket boltz_*)
+    blind_fields = [
+        "blind_converged", "blind_models_on_epitope", "blind_models_tested",
+        "af3_free_iptm", "af3_free_ptm", "af3_free_ipsae_min", "af3_free_lis",
+        "af3_free_mean_interface_pae", "af3_free_binder_plddt", "af3_free_pose_rmsd",
+        "px2_free_iptm", "px2_free_ptm", "px2_free_ipsae_min", "px2_free_lis",
+        "px2_free_mean_interface_pae", "px2_free_binder_plddt", "px2_free_pose_rmsd",
+        "if2_free_iptm", "if2_free_ptm", "if2_free_ipsae_min", "if2_free_lis",
+        "if2_free_mean_interface_pae", "if2_free_binder_plddt", "if2_free_pose_rmsd",
+        "boltz2_free_iptm", "boltz2_free_ptm", "boltz2_free_ipsae_min", "boltz2_free_lis",
+        "boltz2_free_mean_interface_pae", "boltz2_free_binder_plddt", "boltz2_free_pose_rmsd",
+    ]
+
+    all_fields = core_fields + blind_fields + rfd_fields + bg_fields + bc_fields + bc2_fields + px_fields + pc_fields + rosetta_fields + ss_fields + composition_fields
 
     # "tool" is in core_fields and must be populated rather than left blank,
     # so downstream CSV loaders (proteaflow.judgement.loader / Web UI) never
@@ -6692,6 +6754,7 @@ def write_rankings_csv(designs, out_path):
         "cys_count", "liability_count", "liability_flags",
         "status_interface_confidence", "status_epitope_precision", "status_fold_stability",
         "status_interface_physics", "status_developability", "status_biological_context",
+        "blind_converged", "blind_models_on_epitope", "blind_models_tested",
     }
 
     with open(out_path, "w", newline="") as f:
@@ -7616,11 +7679,12 @@ def run_self_test(tools=None, deep=True):
             return -1, str(e)
 
     # ---- host env: the one everything else runs inside -------------------
+    _is_metal_host = (_metal.resolve_validation_backend("auto", CF_AF3_BIN) == "metal")
     for mod, why, fatal in (
-            ("boltz", "Boltz-2 validation backbone", True),
+            ("boltz", "Boltz-2 validation backbone (CUDA)", not _is_metal_host),
             ("gemmi", "structure I/O", True),
             ("numpy", "everything", True),
-            ("torch", "GPU", True),
+            ("torch", "GPU (CUDA)", not _is_metal_host),
             ("plip.structure.preparation", "interaction analysis", False),
             ("vina", "molecule docking (CPU fallback)", False),
             ("meeko", "ligand prep for docking", False),
@@ -7630,11 +7694,23 @@ def run_self_test(tools=None, deep=True):
         _add(f"host:{mod}", "host_env", rc == 0,
              why if rc == 0 else out.strip().splitlines()[-1][:160], fatal=fatal)
 
-    rc, out = _run([sys.executable, "-c",
-                    "import torch;print(torch.cuda.is_available(), torch.cuda.device_count())"],
-                   timeout=180)
-    _add("host:cuda", "host_env", rc == 0 and out.strip().startswith("True"),
-         out.strip()[:80] if rc == 0 else out.strip()[:160])
+    if _is_metal_host:
+        _mgpus = _metal.query_apple_metal_gpu()
+        _add("host:metal_gpu", "host_env", bool(_mgpus),
+             f"{_mgpus[0]['name']} ({_mgpus[0]['memory_total_mb'] // 1024} GB)" if _mgpus else "Apple Metal GPU not detected")
+        _cf_af3 = _metal.find_metal_binary("cf-af3", CF_AF3_BIN)
+        _add("metal:cf_af3", "host_env", _cf_af3 is not None,
+             str(_cf_af3) if _cf_af3 else "cf-af3 not found (`bash build.sh af3`)")
+        _mver = _metal.check_colabfold_metal_version(_cf_af3, check_remote=False)
+        _add("metal:colabfold_metal_version", "host_env", _mver["ok"], _mver["detail"])
+        for _w in _mver.get("warnings", []):
+            _add("metal:version_notice", "host_env", False, _w, fatal=False)
+    else:
+        rc, out = _run([sys.executable, "-c",
+                        "import torch;print(torch.cuda.is_available(), torch.cuda.device_count())"],
+                       timeout=180)
+        _add("host:cuda", "host_env", rc == 0 and out.strip().startswith("True"),
+             out.strip()[:80] if rc == 0 else out.strip()[:160])
 
     # ---- per-tool envs: import the thing the tool actually needs ---------
     ENV_PROBE = {
@@ -7647,33 +7723,41 @@ def run_self_test(tools=None, deep=True):
         "pxdesign":   ("pxdesign",   "import torch", "PXDesign"),
         "proteina":   ("proteina",   "import torch", "Proteina"),
     }
-    want = set(tools) if tools else set(ENV_PROBE) | {"proteina_complexa"}
+    want = set(tools) if tools else set(ENV_PROBE) | {"proteina_complexa", "rfd4p"}
+    if "rfd4p" in want:
+        _rfd4p_bin = _metal.find_metal_binary("cf-rfd4p", CF_RFD4P_BIN)
+        _rfd4p_ver = _metal.check_colabfold_metal_version(_rfd4p_bin) if _rfd4p_bin else {"ok": False, "detail": "cf-rfd4p not found"}
+        _add("tool:rfd4p", "tools", bool(_rfd4p_bin and _rfd4p_ver["ok"]),
+             f"{_rfd4p_bin} ({_rfd4p_ver['detail']})" if (_rfd4p_bin and _rfd4p_ver["ok"]) else _rfd4p_ver["detail"],
+             fatal=_is_metal_host or bool(tools and "rfd4p" in tools))
     for tool, (key, probe, why) in ENV_PROBE.items():
         if tool not in want:
             continue
+        _tfatal = (not _is_metal_host) or bool(tools and tool in tools)
         try:
             # Resolve a bare env NAME to its prefix: _py() builds <env>/bin/python,
             # which is meaningless for a name.
             env = cfg.conda_env_prefix(key) or cfg.conda_env(key)
         except Exception as e:
-            _add(f"tool:{tool}", "tools", False, f"config lookup failed: {e}")
+            _add(f"tool:{tool}", "tools", False, f"config lookup failed: {e}", fatal=_tfatal)
             continue
         py = _py(env)
         if not py:
-            _add(f"tool:{tool}", "tools", False, f"no python in env: {env}")
+            _add(f"tool:{tool}", "tools", False, f"no python in env: {env}", fatal=_tfatal)
             continue
         if not deep:
-            _add(f"tool:{tool}", "tools", True, f"env present: {env}")
+            _add(f"tool:{tool}", "tools", True, f"env present: {env}", fatal=_tfatal)
             continue
         rc, out = _run([py, "-c", probe], timeout=180)
         _add(f"tool:{tool}", "tools", rc == 0,
-             why if rc == 0 else out.strip().splitlines()[-1][:160])
+             why if rc == 0 else out.strip().splitlines()[-1][:160], fatal=_tfatal)
 
     if "proteina_complexa" in want:
+        _pcfatal = (not _is_metal_host) or bool(tools and "proteina_complexa" in tools)
         venv = PROTEINA_COMPLEXA_VENV
         py = _py(venv) if venv else None
         _add("tool:proteina_complexa", "tools", bool(py),
-             f"UV venv python present" if py else f"UV venv missing: {venv}")
+             f"UV venv python present" if py else f"UV venv missing: {venv}", fatal=_pcfatal)
 
     # ---- conda itself -----------------------------------------------------
     # Every tool runs as `conda run ...`, but self_test only ever invoked
@@ -7688,32 +7772,35 @@ def run_self_test(tools=None, deep=True):
              f"`conda run` works ({(_cr.stdout or '').strip()[:60]})"
              if _cr.returncode == 0 else
              f"`conda run` FAILED rc={_cr.returncode}: "
-             f"{((_cr.stderr or '') + (_cr.stdout or '')).strip()[-200:]}")
+             f"{((_cr.stderr or '') + (_cr.stdout or '')).strip()[-200:]}",
+             fatal=not _is_metal_host)
     except FileNotFoundError:
         _add("host:conda_run", "host_env", False,
-             "conda not on PATH — every tool launch would fail")
+             "conda not on PATH — every conda tool launch would fail",
+             fatal=not _is_metal_host)
     except Exception as _e:
-        _add("host:conda_run", "host_env", False, f"conda run check failed: {_e}")
+        _add("host:conda_run", "host_env", False, f"conda run check failed: {_e}",
+             fatal=not _is_metal_host)
 
     # ---- weights: existence AND non-trivial size ------------------------
-    # Covers every tool that has weights. Only 3 of 8 were checked, so a
-    # half-installed box passed --self_test and failed hours into a real run.
+    # On a pure Metal run (e.g. --tools rfd4p), missing Linux CUDA checkpoints are non-fatal warnings.
+    _cuda_weights_fatal = not (_is_metal_host and (not tools or set(tools) <= {"rfd4p"}))
     for label, path in (("bindcraft2", f"{_WEIGHTS_DIR}/bindcraft2/alphafold"),
                         ("rfdiffusion", str(RFDIFFUSION_CKPT)),
                         ("proteina", str(PROTEINA_CKPT)),
                         ("ligandmpnn", str(LIGANDMPNN_CKPT)),
                         ("rfdiffusion3", str(RFD3_WEIGHTS)),
-                        # BindCraft v1 keeps its AF2 params inside its own repo
-                        # dir, not under weights_dir.
                         ("bindcraft", f"{BINDCRAFT_DIR}/params")):
         p = Path(path)
         if p.is_dir():
             n = sum(f.stat().st_size for f in p.glob("*") if f.is_file())
             _add(f"weights:{label}", "weights", n > 10_000_000,
-                 f"{n/1e9:.1f} GB in {path}" if n else f"EMPTY: {path}")
+                 f"{n/1e9:.1f} GB in {path}" if n else f"EMPTY: {path}",
+                 fatal=_cuda_weights_fatal)
         else:
             _add(f"weights:{label}", "weights", p.is_file() and p.stat().st_size > 1_000_000,
-                 f"{p.stat().st_size/1e6:.0f} MB" if p.is_file() else f"missing: {path}")
+                 f"{p.stat().st_size/1e6:.0f} MB" if p.is_file() else f"missing: {path}",
+                 fatal=_cuda_weights_fatal)
 
     # ---- molecule pipeline: the path that failed silently ---------------
     rc, out = _run([sys.executable, "-c",
@@ -7781,10 +7868,13 @@ def report_capabilities(deep=False):
             for line in r.stdout.strip().splitlines():
                 i, name, tot, used = [x.strip() for x in line.split(",")]
                 out.append({"index": int(i), "name": name,
-                            "memory_total_mb": int(tot), "memory_used_mb": int(used)})
-            return out
+                            "memory_total_mb": int(tot), "memory_used_mb": int(used),
+                            "backend": "cuda"})
+            if out:
+                return out
         except Exception:
-            return []
+            pass
+        return _metal.query_apple_metal_gpu()
 
     ENV_KEY = {"rfdiffusion": "rfdiffusion", "rfdiffusion3": "rfdiffusion3",
                "boltzgen": "boltzgen", "bindcraft": "bindcraft",
@@ -7797,7 +7887,16 @@ def report_capabilities(deep=False):
                           else "backbone_only" if tool in BACKBONE_ONLY_TOOLS else "other"),
                  "accepts_cif_target": tool not in ("rfdiffusion", "bindcraft")}
         try:
-            if tool == "proteina_complexa":
+            if tool == "rfd4p":
+                rbin = _metal.find_metal_binary("cf-rfd4p", CF_RFD4P_BIN)
+                entry["env"] = str(rbin) if rbin else None
+                if rbin:
+                    ver = _metal.check_colabfold_metal_version(rbin)
+                    entry["available"] = bool(ver["ok"])
+                    entry["reason"] = None if ver["ok"] else ver["detail"]
+                else:
+                    entry["reason"] = "cf-rfd4p binary not found (colabfold-metal)"
+            elif tool == "proteina_complexa":
                 venv = PROTEINA_COMPLEXA_VENV
                 entry["env"] = str(venv) if venv else None
                 if venv and Path(venv).is_dir():
@@ -7897,6 +7996,10 @@ def report_capabilities(deep=False):
         "deep_check_command": "generate_binders.py --capabilities --deep",
         "helpers": {
             "plip": bool(_sh.which("plip") or (Path(sys.executable).parent / "plip").exists()),
+            "cf_af3": bool(_metal.find_metal_binary("cf-af3", CF_AF3_BIN)),
+            "cf_rfd4p": bool(_metal.find_metal_binary("cf-rfd4p", CF_RFD4P_BIN)),
+            "cf_ef2": bool(_metal.find_metal_binary("cf-ef2", CF_EF2_BIN)),
+            "validation_backend": _metal.resolve_validation_backend("auto", CF_AF3_BIN),
         },
     }
     return caps
@@ -7924,6 +8027,15 @@ def preflight_tools(tools, dry_run=False):
     problems = {}
     for tool in tools:
         try:
+            if tool == "rfd4p":
+                rbin = _metal.find_metal_binary("cf-rfd4p", CF_RFD4P_BIN)
+                if not rbin:
+                    problems[tool] = "cf-rfd4p binary not found (install colabfold-metal and run `bash build.sh rfd4p`)"
+                else:
+                    ver = _metal.check_colabfold_metal_version(rbin)
+                    if not ver["ok"]:
+                        problems[tool] = ver["detail"]
+                continue
             if tool == "proteina_complexa":
                 venv = PROTEINA_COMPLEXA_VENV
                 if not venv or not Path(venv).is_dir():
@@ -8229,7 +8341,7 @@ def _pml_to_cxc(pml_path):
 
     def _sel(s):
         s = s.strip()
-        obj = _re.split(r"\s+and\s+", s, 1)[0].strip()
+        obj = _re.split(r"\s+and\s+", s, maxsplit=1)[0].strip()
         if obj not in objmap:
             return None
         spec = f"#{objmap[obj]}"
@@ -9325,6 +9437,21 @@ def main():
                         default="balanced",
                         help="Secondary structure bias: beta (more sheets), "
                              "helix (more helices), balanced (default, no bias)")
+    parser.add_argument("--backend", choices=["auto", "cuda", "metal"],
+                        default="auto",
+                        help="Validation compute backend: 'auto' (default: uses 'metal' on macOS when "
+                             "cf-af3 is installed, otherwise 'cuda'), 'cuda' (conda boltz), or 'metal' "
+                             "(native Apple Silicon colabfold-metal cf-af3/cf-ef2).")
+    parser.add_argument("--blind_models", default="",
+                        help="Optional comma-separated unconstrained orthogonal blind validation models run on "
+                             "top --blind_top ranked candidates via cf-af3 (e.g. 'af3,protenix2' or "
+                             "'af3,protenix2,intellifold2,boltz2_free'). Kept strictly separate from "
+                             "pocket-conditioned Boltz-2 scores; requires >=2 models at pose RMSD <= 2.5 A "
+                             "for blind_converged.")
+    parser.add_argument("--blind_top", type=int, default=10,
+                        help="Number of top-ranked candidates sent to --blind_models unconstrained panel (default: 10).")
+    parser.add_argument("--no_msa_server", action="store_true",
+                        help="Skip ColabFold MMseqs2 API query on Metal (use single-sequence target A3M unless cached).")
     # --capabilities is a pure query: it must answer without --target/--site/etc,
     # which argparse marks required. Handled before parse_args so an agent can
     # call it as its very first action, knowing nothing about the pipeline.
@@ -9563,12 +9690,24 @@ def main():
         cmd_parts.append(f"--esmfold_plddt_threshold {args.esmfold_plddt_threshold}")
     if bindcraft_filters_preset and bindcraft_filters_preset != "no_filters":
         cmd_parts.append(f"--bindcraft_filters {bindcraft_filters_preset}")
+    if args.backend != "auto":
+        cmd_parts.append(f"--backend {args.backend}")
+    if args.blind_models:
+        cmd_parts.append(f"--blind_models {args.blind_models}")
+        if args.blind_top != 10:
+            cmd_parts.append(f"--blind_top {args.blind_top}")
+    if args.no_msa_server:
+        cmd_parts.append("--no_msa_server")
     cmd_parts.append(f"--out_dir {out_dir}")
     if args.dry_run:
         cmd_parts.append("--dry_run")
+    _active_backend = _metal.resolve_validation_backend(args.backend, CF_AF3_BIN)
     with open(params_file, "w") as f:
         f.write("# Run command (reproducible)\n")
-        f.write("CUDA_VISIBLE_DEVICES=N \\\n  " + " \\\n  ".join(cmd_parts) + "\n")
+        if _active_backend == "metal":
+            f.write(" \\\n  ".join(cmd_parts) + "\n")
+        else:
+            f.write("CUDA_VISIBLE_DEVICES=N \\\n  " + " \\\n  ".join(cmd_parts) + "\n")
         f.write(f"\n# Started: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
         f.write(f"# Machine: {os.uname().nodename}\n")
     log(f"Run parameters saved → {params_file}")
@@ -9655,6 +9794,7 @@ def main():
         "proteina":          run_proteina,
         "proteina_complexa": run_proteina_complexa,
         "rfdiffusion3":      run_rfdiffusion3,
+        "rfd4p":             run_rfd4p,
     }
 
     for tool in tools:
@@ -9786,9 +9926,9 @@ def main():
         # --reprediction ON: Boltz-2 monomer all designs
         passing = validate_boltz_monomer(
             all_designs, val_dir, args.esmfold_plddt_threshold, args.dry_run,
-            n_tag=args.n_tag, c_tag=args.c_tag)
+            n_tag=args.n_tag, c_tag=args.c_tag, backend=args.backend)
     else:
-        # --reprediction OFF: only Boltz-2 monomer for backbone-only tools (RFdiffusion, Proteina).
+        # --reprediction OFF: only Boltz-2 monomer for backbone-only tools (RFdiffusion, Proteina, RFD3, RFD4P).
         # iPTM-native tools (BindCraft, BoltzGen, PXDesign, Proteina Complexa)
         # already have internal validation — monomer filter is redundant for them.
         backbone_all = [d for d in all_designs
@@ -9799,7 +9939,7 @@ def main():
             f"(skipping {len(native_all)} native-iPTM designs)")
         passing_backbone = validate_boltz_monomer(
             backbone_all, val_dir, args.esmfold_plddt_threshold, args.dry_run,
-            n_tag=args.n_tag, c_tag=args.c_tag)
+            n_tag=args.n_tag, c_tag=args.c_tag, backend=args.backend)
         if not passing_backbone and backbone_all and not args.dry_run:
             passing_backbone = backbone_all
         # Native tools pass through directly — no monomer gate
@@ -9826,7 +9966,8 @@ def main():
             boltz_devices=args.boltz_devices,
             n_tag=args.n_tag, c_tag=args.c_tag,
             force_site=args.force_site, site_max_distance=args.site_max_distance,
-            holo_ligands=([x.strip() for x in args.holo_ligands.split(",")] if args.holo_ligands else None))
+            holo_ligands=([x.strip() for x in args.holo_ligands.split(",")] if args.holo_ligands else None),
+            backend=args.backend, use_msa_server=not args.no_msa_server)
     else:
         # --reprediction OFF: only backbone-only tools get Boltz-2
         backbone_designs = [d for d in passing
@@ -9845,7 +9986,8 @@ def main():
                 site_resnums=site_resnums,
                 target_residues=tchain.get("residues"),
                 boltz_devices=args.boltz_devices,
-                n_tag=args.n_tag, c_tag=args.c_tag)
+                n_tag=args.n_tag, c_tag=args.c_tag,
+                backend=args.backend, use_msa_server=not args.no_msa_server)
 
         # For native designs: ensure complex_cif or binder_pdb is set
         # (BindCraft stores binder_pdb, BoltzGen stores complex_cif,
@@ -9887,7 +10029,7 @@ def main():
     log(f"\n{'─' * 50}")
     log("STEP: Rosetta interface scoring (Stage 3)")
     log(f"{'─' * 50}")
-    rosetta_score_interfaces(all_designs, val_dir, dry_run=args.dry_run)
+    rosetta_score_interfaces(all_designs, val_dir, dry_run=args.dry_run, backend=args.backend)
 
     # ── Compute SS fractions + amino acid composition ────────────────────
     log(f"\n{'─' * 50}")
@@ -9987,6 +10129,29 @@ def main():
         if before - len(_ranked):
             log(f"  Site geometry requirement: removed {before - len(_ranked)}/{before} "
                 f"designs whose site geometry was never measured")
+
+    # Optional unconstrained orthogonal blind docking panel (Hard Rule 4: separate from pocket boltz_*)
+    if args.blind_models:
+        _bmodels = _metal.parse_blind_models_arg(args.blind_models)
+        _ranked_for_blind = [d for d in all_ranked if d.get("rank") is not None]
+        if _bmodels and _ranked_for_blind:
+            log(f"\n{'─' * 50}")
+            log(f"STEP: Unconstrained orthogonal blind docking ({','.join(_bmodels)}, top {args.blind_top})")
+            log(f"{'─' * 50}")
+            _metal.validate_blind_panel_metal(
+                _ranked_for_blind,
+                target_seq,
+                val_dir,
+                models=_bmodels,
+                top_k=args.blind_top,
+                n_tag=args.n_tag,
+                c_tag=args.c_tag,
+                holo_ligands=([x.strip() for x in args.holo_ligands.split(",")] if args.holo_ligands else None),
+                use_msa_server=not args.no_msa_server,
+                dry_run=args.dry_run,
+                cf_af3_bin=CF_AF3_BIN or None,
+                log_fn=log,
+            )
 
     # Multi-axis judgement evaluation (CPU, milliseconds)
     _j_profile = "beta_sheet_binder" if args.ss_bias == "beta" else "minibinder_default"

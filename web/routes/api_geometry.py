@@ -19,6 +19,7 @@ from scipy.spatial import ConvexHull
 
 from .. import database
 from .api_results import _parse_site_string
+from proteaflow import metal_backend as _metal
 from proteaflow.judgement.registry import identify_tool
 
 logger = logging.getLogger(__name__)
@@ -135,12 +136,21 @@ def _identify_chains(structure: gemmi.Structure) -> tuple:
 def _find_structure_file(design_id: str, tool: str, out_dir: Path) -> tuple[Optional[str], str]:
     """Locate complex structure file for a design. Returns (path, source)."""
 
-    # Priority 1: Boltz-2 validated complex
+    # Priority 1: Boltz-2 validated complex (CUDA or Apple Silicon Metal)
     boltz_dir = out_dir / "validation" / "boltz" / "boltz_results_batch_inputs" / "predictions" / design_id
     if boltz_dir.is_dir():
         cifs = list(boltz_dir.glob("*.cif"))
         if cifs:
             return str(cifs[0]), "boltz"
+
+    metal_boltz_dir = out_dir / "validation" / "metal_boltz"
+    if metal_boltz_dir.is_dir():
+        mcifs = sorted(
+            p for p in metal_boltz_dir.glob(f"{design_id}_*.cif")
+            if _metal.is_cf_af3_primary_cif(p)
+        )
+        if mcifs:
+            return str(mcifs[0]), "boltz"
 
     # Priority 2: top_designs per-tool directory
     if tool:
@@ -203,6 +213,22 @@ def _find_structure_file(design_id: str, tool: str, out_dir: Path) -> tuple[Opti
         if pc_dir.is_dir():
             for f in pc_dir.rglob(f"{design_id}*.pdb"):
                 return str(f), "native"
+
+    elif tool == "rfd4p":
+        r4_dir = out_dir / "rfd4p" / "rfd4p_output"
+        if r4_dir.is_dir():
+            cifs = sorted(
+                (p for p in r4_dir.glob("*.cif") if not p.name.startswith("sanitized_target")),
+                key=_metal.natural_sort_key,
+            )
+            try:
+                idx = int(design_id.rsplit("_", 1)[-1])
+                if 0 <= idx < len(cifs):
+                    return str(cifs[idx]), "native"
+            except ValueError:
+                pass
+            if cifs:
+                return str(cifs[0]), "native"
 
     return None, ""
 
@@ -494,6 +520,13 @@ def _extract_site_positions(
                 if cifs:
                     candidates.append(("boltz", str(cifs[0])))
                     break
+
+    if not candidates:
+        metal_boltz_dir = out_dir / "validation" / "metal_boltz"
+        if metal_boltz_dir.is_dir():
+            mcifs = sorted(p for p in metal_boltz_dir.glob("*.cif") if _metal.is_cf_af3_primary_cif(p))
+            if mcifs:
+                candidates.append(("boltz", str(mcifs[0])))
 
     if not candidates:
         top_dir = out_dir / "top_designs"

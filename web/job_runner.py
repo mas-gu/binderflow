@@ -87,6 +87,15 @@ def build_generate_cmd(params: dict) -> list[str]:
     mod2 = params.get("bindcraft2_modality", "binder")
     if mod2 and mod2 != "binder":
         cmd.extend(["--bindcraft2_modality", mod2])
+    if params.get("backend") and params["backend"] in ("auto", "cuda", "metal"):
+        cmd.extend(["--backend", params["backend"]])
+    if params.get("blind_models"):
+        cmd.extend(["--blind_models", str(params["blind_models"]).strip()])
+    btop = _num_arg(params, "blind_top")
+    if btop is not None:
+        cmd.extend(["--blind_top", btop])
+    if params.get("no_msa_server"):
+        cmd.append("--no_msa_server")
     return cmd
 
 
@@ -123,6 +132,15 @@ def build_rerank_cmd(params: dict) -> list[str]:
         cmd.extend(["--n_tag", params["n_tag"]])
     if params.get("c_tag"):
         cmd.extend(["--c_tag", params["c_tag"]])
+    if params.get("backend") and params["backend"] in ("auto", "cuda", "metal"):
+        cmd.extend(["--backend", params["backend"]])
+    if params.get("blind_models"):
+        cmd.extend(["--blind_models", str(params["blind_models"]).strip()])
+    btop = _num_arg(params, "blind_top")
+    if btop is not None:
+        cmd.extend(["--blind_top", btop])
+    if params.get("no_msa_server"):
+        cmd.append("--no_msa_server")
     return cmd
 
 
@@ -248,7 +266,8 @@ async def launch_job(job_id: str, params: dict, gpu_id: int):
     _rotate_log(log_path)
 
     env = os.environ.copy()
-    env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+    if os.uname().sysname != "Darwin":
+        env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
     env["PYTHONUNBUFFERED"] = "1"
 
     log_fh = open(log_path, "w")

@@ -49,22 +49,30 @@ OUTPUTS_BASE = Path(_cfg.outputs_dir)
 CONDA_ENV = os.environ.get("CONDA_PREFIX", _cfg.conda_env("boltz"))
 PYTHON_BIN = sys.executable
 
+from proteaflow import metal_backend as _metal
+
 # ---------- defaults for launch form ----------
-DEFAULT_TOOLS = ["rfdiffusion", "rfdiffusion3", "boltzgen", "bindcraft", "bindcraft2", "pxdesign", "proteina", "proteina_complexa"]
+_IS_MAC_METAL = (sys.platform == "darwin" and _metal.find_metal_binary("cf-rfd4p") is not None)
+DEFAULT_TOOLS = (
+    ["rfd4p"]
+    if _IS_MAC_METAL
+    else ["rfdiffusion", "rfdiffusion3", "boltzgen", "bindcraft", "bindcraft2", "pxdesign", "proteina", "proteina_complexa"]
+)
 DEFAULT_MODE = "test"
 DEFAULT_SS_BIAS = "balanced"
 DEFAULT_SCORE_WEIGHTS = "0.3,0.6,0.1"
 DEFAULT_LENGTH = "60-80"
 
 MODE_ESTIMATES = {
-    "test": "~4 hours (1 GPU)",
-    "standard": "~37 hours (1 GPU)",
-    "production": "~5 days (1 GPU)",
+    "test": "~20 min (Apple Metal)" if _IS_MAC_METAL else "~4 hours (1 GPU)",
+    "standard": "~2 hours (Apple Metal)" if _IS_MAC_METAL else "~37 hours (1 GPU)",
+    "production": "~6 hours (Apple Metal)" if _IS_MAC_METAL else "~5 days (1 GPU)",
 }
 
 TOOL_DESCRIPTIONS = {
     "rfdiffusion": "Backbone diffusion design",
     "rfdiffusion3": "All-atom diffusion design (Foundry)",
+    "rfd4p": "RFD4-Proteina — native Apple Silicon Metal all-atom design",
     "boltzgen": "Diffusion-based binder design",
     "bindcraft": "Iterative AF2-based binder design",
     "bindcraft2": "BindCraft2 — AF2 design, modality presets",
